@@ -6,6 +6,7 @@
 ;; Version: 1.0
 ;; Keywords: tools
 ;; Package-Requires: ((emacs "29.1") (websocket "1.16"))
+;; URL: https://github.com/shishimaru/google-colab.el
 
 ;; This program is free software: you can redistribute it and/or modify
 ;; it under the terms of the GNU General Public License as published by
@@ -424,7 +425,8 @@ Use `google-colab-use-session' to set an override for the current buffer."
          (force-mode-line-update t))))))
 
 (defun google-colab--read-session-info (available output)
-  "Extract connection, machine type, and execution state from CLI OUTPUT."
+  "Extract connection, machine type, and execution state from CLI OUTPUT.
+AVAILABLE is non-nil when the CLI status command succeeded."
   (cond
    ((and available (string-match "| Hardware: \\([^|\n]+\\).*| Status: \\(IDLE\\|BUSY\\)" output))
     (let ((machine (string-trim (match-string 1 output)))
@@ -500,7 +502,7 @@ Use `google-colab-use-session' to set an override for the current buffer."
   "Run CLI COMMAND with ARGUMENTS and show PENDING.
 Call FINISH with the exit status and output."
   (unless (executable-find "colab")
-    (user-error "colab is not available in exec-path"))
+    (user-error "Colab is not available in exec-path"))
   (let* ((session (google-colab--session-name))
          (name (google-colab--process-name session))
          ;; Keep the CLI from wrapping table rows before Emacs can align them.
@@ -557,7 +559,7 @@ Call FINISH with the exit status and output."
     (google-colab--python-code (point) (cdr bounds))))
 
 (defun google-colab--execution-error-p (output)
-  "Return non-nil if OUTPUT contains an IPython error traceback.
+  "Return non-nil if OUTPUT contain an IPython error traceback.
 Older Colab CLI versions can print these tracebacks and exit successfully."
   (let ((case-fold-search nil))
     (or (string-match-p "^-+[ \t]*[[:word:]_.]+[ \t]+Traceback (most recent call last)" output)
@@ -828,7 +830,7 @@ If the CLI requests initial authentication, sign in from a terminal."
 (defun google-colab--terminal-command (command)
   "Run interactive CLI COMMAND in a terminal for the current session."
   (let ((session (google-colab--session-name))
-        (cli (or (executable-find "colab") (user-error "colab is not available in exec-path"))))
+        (cli (or (executable-find "colab") (user-error "Colab is not available in exec-path"))))
     (google-colab--ensure-idle session)
     (require 'term)
     (let* ((buffer (make-term (google-colab--process-name session) cli nil command "-s" session))
@@ -847,7 +849,7 @@ Sign in in the browser, then enter the code in the Emacs minibuffer."
   (interactive)
   (let ((session (google-colab--session-name)))
     (when (gethash session google-colab--pending-auth)
-      (user-error "Google Cloud sign-in is already pending. Use M-x google-colab-interrupt to cancel it"))
+      (user-error "Google Cloud sign-in is already pending.  Use M-x google-colab-interrupt to cancel it"))
     (google-colab--ensure-idle session)
     (unless (require 'websocket nil t)
       (user-error "Install the Emacs websocket package to use Colab authentication"))
