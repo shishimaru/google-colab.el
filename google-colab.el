@@ -7,6 +7,7 @@
 ;; Keywords: tools
 ;; Package-Requires: ((emacs "29.1") (websocket "1.16"))
 ;; URL: https://github.com/shishimaru/google-colab.el
+;; Assisted-by: Codex:gpt-6
 
 ;; This program is free software: you can redistribute it and/or modify
 ;; it under the terms of the GNU General Public License as published by
