@@ -7,6 +7,11 @@ do not become part of the Python file.
 
 ![Overview of Google Colab mode in Emacs](demo/screenshot.png)
 
+
+## Demo how it works
+
+https://github.com/user-attachments/assets/d55bb351-277f-44b7-96a7-6417e8fe3899
+
 ## Installation
 
 - Emacs 29.1 or newer.
