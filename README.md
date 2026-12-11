@@ -1,0 +1,199 @@
+# google-colab.el
+
+Run `# %%` cells in regular Python files on Google Colab from Emacs.
+`google-colab-mode` sends each cell to its Colab runtime and displays text,
+tables, and static plots beneath the cell.  The results are Emacs overlays and
+do not become part of the Python file.
+
+![Overview of Google Colab mode in Emacs](demo/screenshot.png)
+
+## Installation
+
+- Emacs 29.1 or newer.
+- The [Google Colab
+  CLI](https://github.com/googlecolab/google-colab-cli#installation) installed
+  locally. In Emacs, `M-: (executable-find "colab") RET` should return its path.
+- The Emacs [websocket](https://elpa.gnu.org/packages/websocket.html) package,
+  version 1.16 or newer, for Google Cloud sign-in from Emacs. Package
+  installation handles this dependency automatically.
+
+Once `google-colab` is available on [MELPA](https://melpa.org/), install it with
+`M-x package-install RET google-colab RET`.  To use a local checkout, put the
+directory containing `google-colab.el` on your load path.
+
+```emacs-lisp
+(add-to-list 'load-path "/path/to/google-colab")
+(require 'google-colab)
+```
+
+## Quick start
+
+1. In a terminal, run `colab sessions` and complete the CLI sign-in if prompted.
+2. Open a Python file in Emacs and run `M-x google-colab-mode`.
+3. Run `M-x google-colab-start-session` to start a CPU runtime for the file. Use
+   `C-u M-x google-colab-start-session` to choose a GPU model, subject to your
+   Colab account's availability.
+4. Put point on the `# %%` line or anywhere inside the cell and run `M-x
+   google-colab-run-cell`.
+
+```python
+# %%
+print(1 + 2)
+
+# %%
+import pandas as pd
+
+sales = pd.DataFrame({"day": ["Mon", "Tue", "Wed"], "sales": [1, 3, 2]})
+display(sales)
+
+# %%
+import matplotlib.pyplot as plt
+
+plt.plot(sales["day"], sales["sales"], marker="o")
+plt.ylabel("Sales")
+plt.show()
+```
+
+Run the second cell before the third so that `sales` is defined in the runtime.
+The cell marker shows `…` while running, `✓` on success, `✗` on failure, and `■`
+after an interrupt.  The mode line shows the session, connection and runtime
+status, machine type, and compute unit balance when available.
+
+![Colab session status in the Emacs mode line](demo/modeline.png)
+
+## Keyboard shortcuts
+
+The mode ships with an empty keymap. Bind the commands you use in your Emacs init file.
+
+```emacs-lisp
+(with-eval-after-load 'google-colab
+  (keymap-set google-colab-mode-map "C-M-n" #'google-colab-next-cell)
+  (keymap-set google-colab-mode-map "C-M-p" #'google-colab-previous-cell)
+  (keymap-set google-colab-mode-map "C-M-i" #'google-colab-interrupt)
+  (keymap-set google-colab-mode-map "C-M-<down>" #'google-colab-move-cell-next)
+  (keymap-set google-colab-mode-map "C-M-<up>" #'google-colab-move-cell-previous)
+  (keymap-set google-colab-mode-map "C-<return>" #'google-colab-run-cell)
+  (keymap-set google-colab-mode-map "C-c C-c" #'google-colab-run-cell)
+  (keymap-set google-colab-mode-map "M-<return>" #'google-colab-run-cell-and-insert)
+  (keymap-set google-colab-mode-map "S-<return>" #'google-colab-run-cell-and-next)
+  (keymap-set google-colab-mode-map "C-S-<return>" #'google-colab-run-selection)
+  (keymap-set google-colab-mode-map "C-<f8>" #'google-colab-run-cells-before)
+  (keymap-set google-colab-mode-map "C-<f10>" #'google-colab-run-cells-below)
+  (keymap-set google-colab-mode-map "<f12>" #'google-colab-run-all-cells)
+  (keymap-set google-colab-mode-map "C-c q" #'google-colab-clear-cell-output)
+  (keymap-set google-colab-mode-map "C-c Q" #'google-colab-clear-output))
+```
+
+Use `M-x customize-group RET google-colab RET` to customize the mode, including
+the `google-colab-cell-separator-face` and `google-colab-output-face` faces.
+
+## Commands
+
+Run these commands with `M-x` or bind them in `google-colab-mode-map`.
+
+### Running cells
+
+| Command | Action |
+| --- | --- |
+| `google-colab-run-cell` | Run the current cell. |
+| `google-colab-run-selection` | Run the active region. |
+| `google-colab-send-cell` | Run the active region if one is selected, or run the current cell. |
+| `google-colab-run-cell-and-next` | Run the current cell and move point to the next cell if there is one. |
+| `google-colab-run-cell-and-insert` | Run the current cell, insert a blank cell below it, and move point into the new cell. |
+| `google-colab-run-cells-before` | Run all nonempty cells above the current cell in order. |
+| `google-colab-run-cells-below` | Run the current cell and all nonempty cells below it in order. |
+| `google-colab-run-all-cells` | Run all nonempty cells in the accessible part of the buffer in order. |
+| `google-colab-interrupt` | Interrupt the running cell and stop any queued cells. During Google Cloud sign-in, cancel the pending sign-in instead. |
+
+### Navigation, editing, and output
+
+| Command | Action |
+| --- | --- |
+| `google-colab-next-cell` | Move point to the next cell marker. |
+| `google-colab-previous-cell` | Move point to the start of the previous cell. |
+| `google-colab-move-cell-next` | Move the current or selected marked cells below the next cell. |
+| `google-colab-move-cell-previous` | Move the current or selected marked cells above the previous cell. |
+| `google-colab-delete-cell` | Delete the current cell and save its source text in the kill ring. |
+| `google-colab-clear-cell-output` | Clear the inline result of the current cell. |
+| `google-colab-clear-output` | Clear all inline results in the current buffer. |
+
+### Mode, sessions, and authentication
+
+| Command | Action |
+| --- | --- |
+| `google-colab-mode` | Toggle Colab keybindings, cell marker highlighting, and mode-line status in the current buffer. |
+| `google-colab-start-session` | Start a CPU session. With `C-u`, prompt for a GPU model. |
+| `google-colab-restart-session` | Restart the Python kernel and clear its in-memory state while keeping the runtime and its files. |
+| `google-colab-shutdown-session` | Stop the session and release its runtime. |
+| `google-colab-session-status` | Show the current session’s status and hardware in the echo area. |
+| `google-colab-show-session-name` | Show the current buffer’s session name in the echo area. |
+| `google-colab-use-session` | Set a session name for the current buffer. Press Enter with the input empty to restore the file-specific default. |
+| `google-colab-drivemount` | Mount Google Drive at `/content/drive` in the current runtime. Follow the prompts in the Emacs terminal. |
+| `google-colab-auth` | Authenticate the current runtime for Google Cloud. Approve sign-in in the browser and enter the code in the Emacs minibuffer. |
+
+## Shell commands and timing
+
+Use `# !command` for a shell command on the Colab runtime. The `# !pip install` form
+installs packages into the notebook kernel's Python environment.  Place `# %%time`
+on the first nonblank line after a cell marker to time that cell. These
+directives are comments in regular Python.
+
+```python
+# %%
+# !pip install matplotlib-fontja
+import matplotlib_fontja
+
+# %%
+# %%time
+sum(range(100000))
+```
+
+## Sessions, Drive, and Google Cloud
+
+Each file gets its own session name by default. Run
+`M-x google-colab-show-session-name` to see which session the current buffer uses.
+Closing a Python buffer leaves its runtime allocated. Run
+`M-x google-colab-shutdown-session` to release it, or
+`M-x google-colab-restart-session` to restart the Python kernel.
+
+### Choosing a session
+
+Run `M-x google-colab-use-session` from the Python buffer and enter a session name.
+
+- **Reuse an existing runtime.** If you already started a T4 session named
+  `training`, enter `training` to run this buffer's cells there.
+- **Share Python state across files.** Set two buffers to the same session name
+  to share variables, imports, and installed packages.
+- **Keep using a runtime after renaming a file.** Check the session name before
+  renaming, then enter that name from the renamed file's buffer.
+
+If the prompt is prefilled with a session name, delete it and press Enter with
+the input empty. If the prompt is already empty, just press Enter. This removes
+the override for the current buffer and restores the file-specific session name.
+
+### Google Drive
+
+Run `M-x google-colab-drivemount` and follow the authorization prompts in the Emacs terminal. The runtime mounts Drive at `/content/drive`.
+
+![Mounting Google Drive from the Emacs terminal](demo/drivemount.png)
+
+### Google Cloud authentication
+
+Use `google-colab-auth` to sign in to Google Cloud from the Colab runtime
+attached to your Python buffer. This lets cells use services such as BigQuery
+and Cloud Storage.
+
+1. Start the Colab session, then run `M-x google-colab-auth` from the Python buffer.
+2. Complete Google sign-in in the browser tab that opens and copy the authorization code.
+3. Return to Emacs, paste the code at the masked `Google Cloud authorization code`
+   prompt, and press Enter.
+
+![Emacs minibuffer waiting for the Google Cloud authorization code](demo/auth.png)
+
+Wait for the Colab mode line to show `GCP auth: OK` before running cells that
+need Google Cloud credentials. If sign-in fails, the mode line shows
+`GCP auth: Failed`. Press `C-g` at the prompt to cancel.
+
+## License
+
+See the [GNU General Public License, version 3](LICENSE).

@@ -1,0 +1,992 @@
+;;; google-colab.el --- Run Python cells on Google Colab -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026 Hitoshi Uchida <hitoshi.uchida@gmail.com>
+
+;; Author: Hitoshi Uchida <hitoshi.uchida@gmail.com>
+;; Version: 1.0
+;; Keywords: tools
+;; Package-Requires: ((emacs "29.1") (websocket "1.16"))
+
+;; This program is free software: you can redistribute it and/or modify
+;; it under the terms of the GNU General Public License as published by
+;; the Free Software Foundation, either version 3 of the License, or
+;; (at your option) any later version.
+
+;; This program is distributed in the hope that it will be useful,
+;; but WITHOUT ANY WARRANTY; without even the implied warranty of
+;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+;; GNU General Public License for more details.
+
+;; You should have received a copy of the GNU General Public License
+;; along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+;;; Commentary:
+;;
+;; Install the Google Colab CLI and make `colab' available to Emacs.
+;; Enable `google-colab-mode' in a Python buffer with # %% cell markers.
+;; Each file uses its own session.  Use `google-colab-use-session' to share one.
+;; Use `google-colab-auth' for Google Cloud authentication in the session.
+;; Use `google-colab-drivemount' to authorize and mount Drive for the session.
+;; Use # !command for Colab shell commands and # %%time first to time a cell.
+;; The # !pip install form installs packages in the Colab kernel environment.
+;; Plots appear as inline images below the cell.
+;; Customize the shortcuts in your init file, for example:
+;;
+;; (with-eval-after-load 'google-colab
+;;   (keymap-set google-colab-mode-map "C-c n" #'google-colab-next-cell))
+
+;;; Code:
+
+(require 'ansi-color)
+(require 'cl-lib)
+(require 'seq)
+(require 'subr-x)
+(require 'url-http)
+
+(declare-function make-term "term" (name program &optional startfile &rest switches))
+(declare-function term-char-mode "term" ())
+(declare-function websocket-open "websocket" (url &rest options))
+(declare-function websocket-send-text "websocket" (websocket text))
+(declare-function websocket-frame-text "websocket" (frame))
+(declare-function websocket-close "websocket" (websocket))
+
+(defgroup google-colab nil
+  "Run Python cells in a Google Colab session."
+  :group 'tools)
+
+(defface google-colab-output-face
+  '((((class color) (background dark)) :background "gray20" :foreground "gainsboro" :extend t)
+    (((class color) (background light)) :background "gray90" :foreground "gray15" :extend t)
+    (t :extend t))
+  "Face for inline Colab cell output."
+  :group 'google-colab)
+
+(defface google-colab-cell-separator-face
+  '((((class color) (background dark)) :background "gray20" :extend t)
+    (((class color) (background light)) :background "gray90" :extend t)
+    (t :weight bold :extend t))
+  "Face for the # %% line that begins a Colab cell."
+  :group 'google-colab)
+
+(defcustom google-colab-session-name nil
+  "Explicit Colab session name, or nil to give each file its own session.
+Use `google-colab-use-session' to set an override for the current buffer."
+  :type '(choice (const :tag "Separate session per file" nil) string))
+
+(defvar google-colab--session-info (make-hash-table :test 'equal))
+(defvar google-colab--pending-interrupts (make-hash-table :test 'equal))
+(defvar google-colab--pending-auth (make-hash-table :test 'equal))
+(defvar google-colab--auth-results (make-hash-table :test 'equal))
+(defvar google-colab--compute-units nil)
+(defvar google-colab--compute-unit-rate nil)
+(defvar google-colab--mode-line-timer nil)
+(defvar google-colab-mode)
+(defvar-local google-colab--automatic-session nil)
+
+(defconst google-colab--cell-marker "^#[ \t]*%%\\(?:[ \t]\\|$\\)")
+(defconst google-colab--directive "^#[ \t]*\\(?:![ \t]*\\([^ \t\n].*\\)\\|%%time[ \t]*\\)$")
+(defconst google-colab--output-properties '(google-colab-output my-colab-output my-colab-plot))
+
+(defun google-colab--session-name ()
+  "Return the explicit or file-specific Colab session name for this buffer."
+  (or google-colab-session-name
+      (let* ((file (or buffer-file-truename buffer-file-name))
+             (identity (or file (format "buffer:%d:%s" (emacs-pid) (buffer-name)))))
+        (unless (equal identity (car google-colab--automatic-session))
+          (let* ((base (if file (file-name-base file) (buffer-name)))
+                 (label (string-trim (replace-regexp-in-string "[^a-zA-Z0-9_-]+" "-" base) "-+" "-+")))
+            (setq google-colab--automatic-session
+                  (cons identity (format "%s-%s" (if (string-empty-p label) "buffer" (truncate-string-to-width label 24))
+                                         (substring (secure-hash 'sha256 identity) 0 12))))))
+        (cdr google-colab--automatic-session))))
+
+(defun google-colab--process-name (session)
+  "Return the CLI process name for SESSION."
+  (concat "google-colab:" session))
+
+(defun google-colab--ensure-idle (session)
+  "Signal a user error if a Colab command is running for SESSION."
+  (when (or (process-live-p (get-process (google-colab--process-name session)))
+            (gethash session google-colab--pending-auth)
+            (gethash session google-colab--pending-interrupts))
+    (user-error "A Colab command is already running in %s" session)))
+
+(defun google-colab--execution ()
+  "Return the Colab command process for the current buffer's session."
+  (get-process (google-colab--process-name (google-colab--session-name))))
+
+(defun google-colab--find-cell-marker (&optional backward limit)
+  "Find a cell marker up to LIMIT, searching BACKWARD when non-nil."
+  (let ((search (if backward #'re-search-backward #'re-search-forward))
+        marker)
+    (while (and (not marker) (funcall search google-colab--cell-marker limit t))
+      (let ((start (match-beginning 0)))
+        (unless (save-excursion (nth 3 (syntax-ppss start)))
+          (setq marker start))))
+    marker))
+
+(defun google-colab--font-lock-separator (limit)
+  "Find a cell separator up to LIMIT and match its entire line."
+  (when-let ((start (google-colab--find-cell-marker nil limit)))
+    (goto-char (min limit (line-beginning-position 2)))
+    (set-match-data (list start (point)))
+    t))
+
+(defconst google-colab--separator-keywords
+  '((google-colab--font-lock-separator (0 'google-colab-cell-separator-face prepend))))
+
+(defun google-colab--cell-start ()
+  "Return the start of the current cell, including its marker."
+  (save-excursion
+    (end-of-line)
+    (or (google-colab--find-cell-marker t) (point-min))))
+
+(defun google-colab--cell-bounds ()
+  "Return the start and end positions of the current cell."
+  (save-excursion
+    (let ((start (google-colab--cell-start)))
+      (goto-char start)
+      (forward-line 1)
+      (cons start (or (google-colab--find-cell-marker) (point-max))))))
+
+(defun google-colab-next-cell ()
+  "Move to the marker of the next Python cell."
+  (interactive)
+  (goto-char (or (save-excursion
+                   (end-of-line)
+                   (google-colab--find-cell-marker))
+                 (user-error "No next Colab cell"))))
+
+(defun google-colab-previous-cell ()
+  "Move to the start of the previous Python cell."
+  (interactive)
+  (goto-char (or (save-excursion
+                   (goto-char (google-colab--cell-start))
+                   (or (google-colab--find-cell-marker t)
+                       (unless (or (bobp)
+                                   (string-blank-p (buffer-substring-no-properties (point-min) (point))))
+                         (point-min))))
+                 (user-error "No previous Colab cell"))))
+
+(defun google-colab--transpose-cells (start middle end)
+  "Swap adjacent cells at START and MIDDLE, ending at END."
+  ;; Leave the separator and any final newline in place.
+  (let* ((right-end (if (eq (char-before end) ?\n) (1- end) end))
+         (new-middle (+ start (- right-end middle) 1))
+         (new-position (lambda (position)
+                         (+ position (if (< position middle) (- new-middle start) (- start middle)))))
+         (cursor (funcall new-position (min (point) right-end)))
+         (process (google-colab--execution))
+         (location (and process (process-get process 'google-colab-location)))
+         (pending (and location (eq (marker-buffer location) (current-buffer)) (marker-position location)))
+         results)
+    (dolist (overlay (overlays-in start end))
+      (when (or (overlay-get overlay 'google-colab-cell-status)
+                (seq-some (lambda (property) (overlay-get overlay property)) google-colab--output-properties))
+        (push (list overlay (funcall new-position (overlay-start overlay))
+                    (funcall new-position (overlay-end overlay))) results)))
+    (atomic-change-group
+      (unless (eq buffer-undo-list t)
+        (push (list 'apply #'google-colab--remove-cell-display start end) buffer-undo-list))
+      (transpose-regions start (1- middle) middle right-end))
+    (dolist (result results)
+      (apply #'move-overlay result))
+    (when (and pending (<= start pending end))
+      (set-marker location (cond ((= pending start) start)
+                                 ((= pending middle) end)
+                                 ((= pending end) new-middle)
+                                 (t (funcall new-position pending)))))
+    (goto-char cursor)))
+
+(defun google-colab--move-cell (backward)
+  "Move the current or selected marked cells, moving BACKWARD if non-nil."
+  (let* ((selected (and (use-region-p) (< (region-beginning) (region-end))))
+         (point-after-mark (and selected (> (point) (mark))))
+         (start (if selected
+                    (save-excursion (goto-char (region-beginning)) (google-colab--cell-start))
+                  (google-colab--cell-start)))
+         (end (save-excursion
+                (when selected (goto-char (1- (region-end))))
+                (cdr (google-colab--cell-bounds)))))
+    (unless (save-excursion (goto-char start) (looking-at google-colab--cell-marker))
+      (user-error "The current cell needs a # %% marker to move"))
+    (let* ((left (if backward
+                     (or (save-excursion (goto-char start) (google-colab--find-cell-marker t))
+                         (user-error "No previous marked Colab cell"))
+                   start))
+           (middle (if backward start end))
+           (right (if backward
+                      end
+                    (when (= end (point-max)) (user-error "No next Colab cell"))
+                    (save-excursion (goto-char end) (cdr (google-colab--cell-bounds)))))
+           (moved-end (if backward (+ left (- end start) (if (eq (char-before end) ?\n) 0 1)) right)))
+      (when selected (goto-char start))
+      (google-colab--transpose-cells left middle right)
+      (when selected
+        (if point-after-mark
+            (progn (set-mark (point)) (goto-char moved-end))
+          (set-mark moved-end))
+        (activate-mark)))))
+
+(defun google-colab-move-cell-next ()
+  "Move the current or selected marked cells below the next cell."
+  (interactive)
+  (google-colab--move-cell nil))
+
+(defun google-colab-move-cell-previous ()
+  "Move the current or selected marked cells above the previous cell."
+  (interactive)
+  (google-colab--move-cell t))
+
+(defun google-colab--remove-output (start end)
+  "Remove inline Colab overlays between START and END."
+  (dolist (property google-colab--output-properties)
+    (remove-overlays start end property t)))
+
+(defun google-colab--remove-cell-display (start end)
+  "Remove Colab output and cell status overlays between START and END."
+  (google-colab--remove-output start end)
+  (remove-overlays start end 'google-colab-cell-status t))
+
+(defun google-colab-delete-cell ()
+  "Delete the current Python cell and save its source in the kill ring."
+  (interactive)
+  (barf-if-buffer-read-only)
+  (let* ((bounds (google-colab--cell-bounds))
+         (start (car bounds))
+         (end (cdr bounds))
+         (process (google-colab--execution))
+         (location (and process (process-get process 'google-colab-location))))
+    (when (and location (eq (marker-buffer location) (current-buffer))
+               (< start location) (<= location end))
+      (set-marker location nil))
+    (google-colab--remove-cell-display start end)
+    (kill-region start end)))
+
+(defun google-colab-clear-output ()
+  "Clear inline Colab results from the current buffer."
+  (interactive)
+  (save-restriction
+    (widen)
+    (google-colab--remove-output (point-min) (point-max))))
+
+(defun google-colab--clear-cell-output (start end)
+  "Clear inline output for the cell from START to END."
+  (when (< start end)
+    ;; Older overlays at a cell boundary belong to the preceding cell.
+    (google-colab--remove-output (1+ start) end)
+    (google-colab--remove-output end end)))
+
+(defun google-colab-clear-cell-output ()
+  "Clear the inline Colab result of the focused cell."
+  (interactive)
+  (let ((bounds (google-colab--cell-bounds)))
+    (google-colab--clear-cell-output (car bounds) (cdr bounds))))
+
+(defun google-colab--clear-result-at (end)
+  "Clear the result for code ending at END and return its display position."
+  (save-excursion
+    (goto-char end)
+    (google-colab--remove-output (point) (point))
+    (when (and (bolp) (not (bobp)))
+      (backward-char))
+    (end-of-line)
+    (google-colab--remove-output (point) (point))
+    (point)))
+
+(defun google-colab--cell-status-overlay (start)
+  "Return the display overlay for the cell header at START."
+  (save-excursion
+    (goto-char start)
+    (when (looking-at google-colab--cell-marker)
+      (or (seq-find (lambda (overlay) (overlay-get overlay 'google-colab-cell-status)) (overlays-at start))
+          (let ((overlay (make-overlay start (line-end-position) nil t t)))
+            (overlay-put overlay 'google-colab-cell-status t)
+            (overlay-put overlay 'evaporate t)
+            overlay)))))
+
+(defun google-colab--set-cell-status (overlay state)
+  "Display execution STATE beside the cell header covered by OVERLAY."
+  (when (and overlay (overlay-buffer overlay))
+    (pcase-let* ((`(,symbol ,face ,help)
+                  (pcase state
+                    ('running '("…" shadow "Colab cell running"))
+                    ('success '("✓" success "Last Colab run succeeded"))
+                    ('failed '("✗" error "Last Colab run failed"))
+                    ('interrupted '("■" warning "Colab run ended after an interrupt request"))))
+                 (label (propertize (format " %s " symbol)
+                                    'face (list face 'google-colab-cell-separator-face) 'help-echo help)))
+      (put-text-property 0 1 'cursor t label)
+      (overlay-put overlay 'after-string label))))
+
+(defun google-colab--format-table (lines columns)
+  "Align serialized table LINES with COLUMNS, or return nil if they differ."
+  (let ((rows (mapcar (lambda (line) (mapcar #'string-trim (split-string (concat " " line) " | "))) lines))
+        (widths (make-list columns 0)))
+    (when (seq-every-p (lambda (row) (= (length row) columns)) rows)
+      (dolist (row rows)
+        (setq widths (seq-mapn #'max widths (mapcar #'string-width row))))
+      (let* ((aligned (mapcar (lambda (row)
+                                (concat "| " (string-join (seq-mapn (lambda (cell width)
+                                                                      (concat cell (make-string (- width (string-width cell)) ?\s)))
+                                                                    row widths)
+                                                          " | ")
+                                        " |"))
+                              rows))
+             (rule (mapconcat (lambda (width) (make-string (+ width 2) ?-)) widths "+")))
+        (propertize (string-join (cons (car aligned) (cons (concat "|" rule "|") (cdr aligned))) "\n")
+                    'face 'fixed-pitch)))))
+
+(defun google-colab--format-tables (output)
+  "Align tables serialized by the Colab CLI within OUTPUT."
+  (let ((rule "^---\\(?:|---\\)+[ \t]*$"))
+    (if (not (string-match-p rule output))
+        output
+      (let ((lines (split-string output "\n")) formatted)
+        (while lines
+          (let ((line (pop lines)))
+            (if (and (string-prefix-p "| " line) (car lines) (string-match-p rule (car lines)))
+                (let* ((separator (pop lines))
+                       (columns (length (split-string separator "|")))
+                       (rows (list line)))
+                  ;; html2text emits a leading pipe for an empty index header.
+                  (while (and (car lines) (or (string-prefix-p "| " (car lines)) (string-search " | " (car lines)))
+                              (not (and (string-prefix-p "| " (car lines))
+                                        (cadr lines) (string-match-p rule (cadr lines)))))
+                    (push (pop lines) rows))
+                  (setq rows (nreverse rows))
+                  (push (or (google-colab--format-table rows columns)
+                            (string-join (cons line (cons separator (cdr rows))) "\n"))
+                        formatted))
+              (push line formatted))))
+        (string-join (nreverse formatted) "\n")))))
+
+(defun google-colab--show-output (output plot location)
+  "Display OUTPUT and the image from PLOT at LOCATION."
+  (when-let ((source (marker-buffer location)))
+    (let* ((output (google-colab--format-tables (string-trim output "\n+" "\n+")))
+           (image (when (> (file-attribute-size (file-attributes plot)) 0)
+                    (with-temp-buffer
+                      (set-buffer-multibyte nil)
+                      (insert-file-contents-literally plot)
+                      (create-image (buffer-string) nil t))))
+           (text (concat (unless (string-blank-p output) (concat output "\n"))
+                         (when image (concat (propertize "[Colab plot]" 'display image) "\n")))))
+      (with-current-buffer source
+        (save-restriction
+          (widen)
+          (save-excursion
+            (goto-char (google-colab--clear-result-at location))
+            (unless (string-empty-p text)
+              (add-face-text-property 0 (length text) 'google-colab-output-face t text)
+              (let ((overlay (make-overlay (point) (point) nil t t)))
+                (overlay-put overlay 'google-colab-output t)
+                (overlay-put overlay 'after-string
+                             (concat (propertize " " 'cursor t) "\n\n"
+                                     text
+                                     (when (eobp) "\n")))))))))))
+
+(defun google-colab--filter (process chunk)
+  "Collect output CHUNK from PROCESS."
+  (process-put process 'google-colab-output (cons chunk (process-get process 'google-colab-output))))
+
+(defun google-colab--output (process)
+  "Return PROCESS output with terminal codes and CLI update notices removed."
+  (let* ((ansi-color-context nil)
+         (output (ansi-color-filter-apply (apply #'concat (reverse (process-get process 'google-colab-output)))))
+         (notices (concat "^\\[colab\\] \\(?:A new version of Colab CLI is available:"
+                          "\\|You can run 'colab update\\|Run 'colab update\\|To silence this check,\\).*"
+                          "\\(?:\n\\|\\'\\)")))
+    (replace-regexp-in-string notices "" output)))
+
+(defun google-colab--mode-line-sessions ()
+  "Return the session names monitored by buffers with Colab mode enabled."
+  (let (sessions)
+    (dolist (buffer (buffer-list) (delete-dups sessions))
+      (when (buffer-local-value 'google-colab-mode buffer)
+        (push (with-current-buffer buffer (google-colab--session-name)) sessions)))))
+
+(defun google-colab--query (name arguments receive)
+  "Run a background Colab query named NAME with ARGUMENTS and call RECEIVE."
+  (unless (process-live-p (get-process name))
+    (let ((default-directory (expand-file-name "~/")))
+      (condition-case nil
+          (process-send-eof
+           (make-process :name name :connection-type 'pipe :noquery t
+                         :command (cons "colab" arguments) :filter #'google-colab--filter
+                         :sentinel (lambda (process _event)
+                                     (when (memq (process-status process) '(exit signal))
+                                       (funcall receive (zerop (process-exit-status process))
+                                                (google-colab--output process))
+                                       (force-mode-line-update t)))))
+        (file-error
+         (funcall receive nil "")
+         (force-mode-line-update t))))))
+
+(defun google-colab--read-session-info (available output)
+  "Extract connection, machine type, and execution state from CLI OUTPUT."
+  (cond
+   ((and available (string-match "| Hardware: \\([^|\n]+\\).*| Status: \\(IDLE\\|BUSY\\)" output))
+    (let ((machine (string-trim (match-string 1 output)))
+          (state (if (equal (match-string 2 output) "IDLE") "Idle" "Running")))
+      (when (string-match "| Shape: \\([^|\n]+\\)" output)
+        (let ((shape (string-trim (match-string 1 output))))
+          (unless (member shape '("Standard" "STANDARD" "-" "N/A"))
+            (setq machine (concat machine " " shape)))))
+      (list "Connected" machine state)))
+   ((and available (string-match-p "not found\\|No active sessions" output)) '("Offline" nil nil))
+   (t '("Unavailable" nil nil))))
+
+(defun google-colab--refresh-session-info (session)
+  "Refresh the cached status of SESSION when no command is using it."
+  (let ((command (google-colab--process-name session)))
+    (unless (process-live-p (get-process command))
+      (google-colab--query
+       (concat "google-colab-status-" session) (list "status" "-s" session)
+       (lambda (available output)
+         (unless (process-live-p (get-process command))
+           (let ((info (google-colab--read-session-info available output)))
+             (when (equal (car info) "Offline")
+               (remhash session google-colab--auth-results))
+             (puthash session info google-colab--session-info))))))))
+
+(defun google-colab--refresh-mode-line ()
+  "Refresh cached Colab status for buffers that display it."
+  (let ((sessions (google-colab--mode-line-sessions)))
+    (if (null sessions)
+        (when google-colab--mode-line-timer
+          (cancel-timer google-colab--mode-line-timer)
+          (setq google-colab--mode-line-timer nil))
+      (mapc #'google-colab--refresh-session-info sessions)
+      (google-colab--query
+       "google-colab-usage" '("usage")
+       (lambda (available output)
+         (setq google-colab--compute-units
+               (when (and available (string-match "^Current balance: \\([0-9,.]+\\) compute units" output))
+                 (match-string 1 output))
+               google-colab--compute-unit-rate
+               (when (and available (string-match "^Usage rate: \\([0-9,.]+\\)/hr" output))
+                 (match-string 1 output))))))))
+
+(defun google-colab--mode-line ()
+  "Format the cached Colab status for the current buffer."
+  (let* ((session (google-colab--session-name))
+         (info (gethash session google-colab--session-info))
+         (process (get-process (google-colab--process-name session)))
+         (auth-pending (gethash session google-colab--pending-auth))
+         (auth (unless auth-pending (gethash session google-colab--auth-results)))
+         (command (if auth-pending "auth"
+                    (when (process-live-p process) (process-get process 'google-colab-command))))
+         (running (pcase command
+                    ("exec" (if (gethash session google-colab--pending-interrupts) "Interrupting" "Running"))
+                    ("new" "Starting")
+                    ("stop" "Stopping")
+                    ("restart-kernel" "Restarting")
+                    ("auth" "Authenticating")
+                    ("drivemount" "Mounting Drive")
+                    (_ (nth 2 info)))))
+    (format " Colab[%s]: %s / %s / CU %s%s / %s%s " (replace-regexp-in-string "%" "%%" session t t)
+            (or (car info) "Checking") (or (nth 1 info) "—")
+            (or google-colab--compute-units "?")
+            (if google-colab--compute-unit-rate (format " (%s/hr)" google-colab--compute-unit-rate) "")
+            (or running "—")
+            (pcase auth
+              ('success " / GCP auth: OK")
+              ('cancelled " / GCP auth: Cancelled")
+              ('failed " / GCP auth: Failed")
+              (_ "")))))
+
+(defun google-colab--run (command arguments pending finish)
+  "Run CLI COMMAND with ARGUMENTS and show PENDING.
+Call FINISH with the exit status and output."
+  (unless (executable-find "colab")
+    (user-error "colab is not available in exec-path"))
+  (let* ((session (google-colab--session-name))
+         (name (google-colab--process-name session))
+         ;; Keep the CLI from wrapping table rows before Emacs can align them.
+         (process-environment (if (equal command "exec")
+                                  (cons "COLUMNS=256" process-environment)
+                                process-environment)))
+    (google-colab--ensure-idle session)
+    (let ((process (make-process :name name :connection-type 'pipe :noquery t
+                                 :command (append (list "colab" command "-s" session) arguments)
+                                 :filter #'google-colab--filter
+                                 :sentinel (lambda (process _event)
+                                             (when (memq (process-status process) '(exit signal))
+                                               (when (and (equal command "stop") (zerop (process-exit-status process)))
+                                                 (remhash session google-colab--auth-results))
+                                               (unwind-protect
+                                                   (funcall finish (process-exit-status process)
+                                                            (google-colab--output process))
+                                                 (when (member command '("new" "stop" "restart-kernel"))
+                                                   (google-colab--refresh-mode-line))
+                                                 (force-mode-line-update t)))))))
+      (process-put process 'google-colab-command command)
+      (force-mode-line-update t)
+      (message "%s (%s)" pending session)
+      process)))
+
+(defun google-colab--python-code (start end)
+  "Return code between START and END, expanding Colab comment directives."
+  (save-excursion
+    (goto-char start)
+    (let ((cursor start) chunks)
+      (while (re-search-forward google-colab--directive end t)
+        (let ((line (match-beginning 0))
+              (line-end (match-end 0))
+              (shell (match-string-no-properties 1)))
+          (unless (save-excursion (nth 3 (syntax-ppss line)))
+            (when (and (null shell) (not (string-blank-p (buffer-substring-no-properties start line))))
+              (user-error "# %%%%time must be the first nonblank line of the code you run"))
+            (push (buffer-substring-no-properties cursor line) chunks)
+            (push (cond ((null shell) "%%time")
+                        ((string-match "\\`pip[ \t]+install[ \t]+\\([^ \t].*\\)\\'" shell)
+                         (concat "%pip install " (match-string 1 shell)))
+                        (t (concat "!" shell)))
+                  chunks)
+            (setq cursor line-end))))
+      (push (buffer-substring-no-properties cursor end) chunks)
+      (apply #'concat (nreverse chunks)))))
+
+(defun google-colab--cell-code (bounds)
+  "Return the code between BOUNDS, skipping the cell marker."
+  (save-excursion
+    (goto-char (car bounds))
+    (when (looking-at google-colab--cell-marker)
+      (forward-line 1))
+    (google-colab--python-code (point) (cdr bounds))))
+
+(defun google-colab--execution-error-p (output)
+  "Return non-nil if OUTPUT contains an IPython error traceback.
+Older Colab CLI versions can print these tracebacks and exit successfully."
+  (let ((case-fold-search nil))
+    (or (string-match-p "^-+[ \t]*[[:word:]_.]+[ \t]+Traceback (most recent call last)" output)
+        (string-match-p
+         (concat "^  File \"[^\"\n]+\", line [0-9]+\n"
+                 "\\(?: +[^\n]*\n\\)*\\(?:SyntaxError\\|IndentationError\\|TabError\\):")
+         output))))
+
+(defun google-colab--send-code (code end &optional on-success cell-start)
+  "Run CODE and show its result at END, then call ON-SUCCESS on success.
+When CELL-START is set, clear all output in that cell before sending."
+  (when (string-blank-p code)
+    (user-error "There is no Colab code to run"))
+  (let ((session (google-colab--session-name))
+        (plot (make-temp-file (expand-file-name "emacs-colab-"
+                                               (or (getenv "XDG_RUNTIME_DIR") temporary-file-directory))
+                              nil ".png"))
+        (location (copy-marker end))
+        indicator
+        process)
+    (unwind-protect
+        (setq process
+              (google-colab--run
+               "exec" (list "--output-image" plot) "Running cell on Colab…"
+               (lambda (status output)
+                 (let ((cancelled (process-get process 'google-colab-cancelled))
+                       (failed (or (not (zerop status)) (google-colab--execution-error-p output))))
+                   (unwind-protect
+                       (progn
+                         (google-colab--set-cell-status
+                          indicator (cond (cancelled 'interrupted) (failed 'failed) (t 'success)))
+                         (cond (cancelled (message "Colab cell run ended after an interrupt request (%s)" session))
+                               ((not (zerop status)) (message "Colab cell failed (exit %d, %s)" status session))
+                               (failed (message "Colab cell failed (%s)" session))
+                               (t (message "Colab cell finished (%s)" session)))
+                         (let ((image-notice (regexp-quote (format "[Image saved to: %s]" plot))))
+                           (google-colab--show-output
+                            (replace-regexp-in-string (concat "^" image-notice "\\(?:\n\\|\\'\\)") "" output)
+                            plot location)))
+                     (set-marker location nil)
+                     (delete-file plot))
+                   (when (and on-success (not failed) (not cancelled))
+                     (funcall on-success))))))
+      (unless process
+        (set-marker location nil)
+        (delete-file plot)))
+    (process-put process 'google-colab-location location)
+    (if cell-start
+        (progn
+          (google-colab--clear-cell-output cell-start end)
+          (setq indicator (google-colab--cell-status-overlay cell-start))
+          (google-colab--set-cell-status indicator 'running))
+      (google-colab--clear-result-at end))
+    (process-send-string process code)
+    (process-send-eof process)))
+
+(defun google-colab-run-cell ()
+  "Run the focused # %% cell on Colab."
+  (interactive)
+  (let ((bounds (google-colab--cell-bounds)))
+    (google-colab--send-code (google-colab--cell-code bounds) (cdr bounds) nil (car bounds))))
+
+(defun google-colab-run-selection ()
+  "Run the active selection on Colab."
+  (interactive)
+  (unless (use-region-p) (user-error "Select Python code to run"))
+  (google-colab--send-code (google-colab--python-code (region-beginning) (region-end)) (region-end)))
+
+(defun google-colab-send-cell ()
+  "Run the active region or current # %% cell on Colab."
+  (interactive)
+  (if (use-region-p) (google-colab-run-selection) (google-colab-run-cell)))
+
+(defun google-colab-run-cell-and-next ()
+  "Run the current Colab cell and move to the next cell marker, if any."
+  (interactive)
+  (let ((next (cdr (google-colab--cell-bounds))))
+    (google-colab-run-cell)
+    (when (< next (point-max))
+      (deactivate-mark)
+      (goto-char next))))
+
+(defun google-colab-run-cell-and-insert ()
+  "Run the focused cell and insert a new cell below it."
+  (interactive)
+  (barf-if-buffer-read-only)
+  (let ((end (cdr (google-colab--cell-bounds))))
+    (google-colab-run-cell)
+    (deactivate-mark)
+    (goto-char end)
+    (unless (bolp) (insert "\n"))
+    (insert "# %%\n\n")
+    (backward-char)))
+
+(defun google-colab--run-queue (cells source tick session)
+  "Run CELLS in SOURCE on SESSION while the source modification TICK matches."
+  (if (and (buffer-live-p source) (= tick (buffer-chars-modified-tick source)))
+      (with-current-buffer source
+        (pcase-let ((`(,code ,start ,end) (car cells))
+                    (google-colab-session-name session))
+          (google-colab--send-code
+           code end
+           (when (cdr cells)
+             (lambda () (google-colab--run-queue (cdr cells) source tick session)))
+           start)))
+    (message "Colab run stopped because the source buffer changed")))
+
+(defun google-colab--run-cells (start end)
+  "Run the nonempty cells between START and END in order."
+  (let (cells)
+    (save-excursion
+      (goto-char start)
+      (while (< (point) end)
+        (let* ((bounds (google-colab--cell-bounds))
+               (code (google-colab--cell-code bounds)))
+          (unless (string-blank-p code)
+            (push (list code (car bounds) (cdr bounds)) cells))
+          (goto-char (cdr bounds)))))
+    (unless cells (user-error "There are no nonempty Colab cells to run"))
+    (google-colab--run-queue (nreverse cells) (current-buffer) (buffer-chars-modified-tick) (google-colab--session-name))))
+
+(defun google-colab-run-cells-before ()
+  "Run all nonempty cells above the focused cell."
+  (interactive)
+  (google-colab--run-cells (point-min) (google-colab--cell-start)))
+
+(defun google-colab-run-cells-below ()
+  "Run the focused cell and all nonempty cells below it."
+  (interactive)
+  (google-colab--run-cells (google-colab--cell-start) (point-max)))
+
+(defun google-colab-run-all-cells ()
+  "Run all nonempty cells in the accessible part of the buffer."
+  (interactive)
+  (google-colab--run-cells (point-min) (point-max)))
+
+(defun google-colab--kernel-connection (session)
+  "Return the interrupt endpoint and proxy token for SESSION."
+  (let* ((sessions (condition-case nil
+                       (with-temp-buffer
+                         (insert-file-contents "~/.config/colab-cli/sessions.json")
+                         (json-parse-buffer))
+                     ((file-error json-error) (user-error "Could not read the Colab CLI session file"))))
+         (entry (and (hash-table-p sessions) (gethash session sessions)))
+         (base (and (hash-table-p entry) (gethash "url" entry)))
+         (kernel (and (hash-table-p entry) (gethash "kernel_id" entry)))
+         (token (and (hash-table-p entry) (gethash "token" entry))))
+    (unless (and (stringp base) (string-match-p "\\`https://[^/?#@[:space:]]+\\(?:/[^?#[:space:]]*\\)?\\'" base)
+                 (stringp kernel) (string-match-p "\\`[a-zA-Z0-9_-]+\\'" kernel)
+                 (stringp token) (not (string-blank-p token)) (not (string-match-p "[[:cntrl:]]" token)))
+      (user-error "Colab kernel is not ready to interrupt"))
+    (list (concat (string-trim-right base "/+") "/api/kernels/" kernel "/interrupt") token)))
+
+(defun google-colab--request-interrupt (endpoint token callback)
+  "Request a kernel interrupt at ENDPOINT using TOKEN.
+Call CALLBACK with the HTTP status or a short error message."
+  (let ((url-request-method "POST")
+        (url-request-data "")
+        (url-request-extra-headers
+         `(("Authorization" . ,(concat "Bearer " token))
+           ("X-Colab-Runtime-Proxy-Token" . ,token)
+           ("X-Colab-Client-Agent" . "colab-cli")))
+        (url-max-redirections 0)
+        (url-http-attempt-keepalives nil)
+        timer done)
+    (cl-labels ((finish (status)
+                  (unless done
+                    (setq done t)
+                    (when timer (cancel-timer timer))
+                    (funcall callback status))))
+      (condition-case nil
+          (let ((response (url-retrieve endpoint
+                                        (lambda (_status)
+                                          (unwind-protect
+                                              (finish (or (bound-and-true-p url-http-response-status)
+                                                          "could not reach the Colab kernel"))
+                                            (kill-buffer (current-buffer))))
+                                        nil t t)))
+            (unless done
+              (with-current-buffer response
+                (setq-local url-max-redirections 0))
+              (setq timer (run-at-time 10 nil (lambda ()
+                                               (finish "request timed out")
+                                               (when (buffer-live-p response) (kill-buffer response)))))))
+        (error (finish "could not reach the Colab kernel"))))))
+
+(defun google-colab-interrupt ()
+  "Interrupt the running Colab cell or cancel Google Cloud sign-in.
+When interrupting a cell, stop any queued cells."
+  (interactive)
+  (let* ((session (google-colab--session-name))
+         (cancel-auth (gethash session google-colab--pending-auth))
+         (execution (google-colab--execution)))
+    (if (functionp cancel-auth)
+        (funcall cancel-auth)
+      (unless (and (process-live-p execution) (equal (process-get execution 'google-colab-command) "exec"))
+        (user-error "No Colab cell is running in %s" session))
+      (when (gethash session google-colab--pending-interrupts)
+        (user-error "A Colab interrupt is already pending"))
+      (pcase-let ((`(,endpoint ,token) (google-colab--kernel-connection session)))
+        (puthash session t google-colab--pending-interrupts)
+        (process-put execution 'google-colab-cancelled t)
+        (force-mode-line-update t)
+        (message "Interrupting Colab cell…")
+        (google-colab--request-interrupt
+         endpoint token
+         (lambda (status)
+           (remhash session google-colab--pending-interrupts)
+           (cond ((and (integerp status) (<= 200 status 299)) (message "Colab interrupt sent"))
+                 ((integerp status) (message "Colab interrupt failed (HTTP %d)" status))
+                 (t (message "Colab interrupt failed: %s" status)))
+           (force-mode-line-update t)))))))
+
+(defvar-keymap google-colab-mode-map
+  :doc "User-defined shortcuts for `google-colab-mode'.")
+
+;;;###autoload
+(define-minor-mode google-colab-mode
+  "Enable Colab shortcuts, cell separator highlighting, and mode-line status."
+  :keymap google-colab-mode-map
+  (font-lock-remove-keywords nil google-colab--separator-keywords)
+  (when google-colab-mode
+    (font-lock-add-keywords nil google-colab--separator-keywords 'append))
+  (when font-lock-mode
+    (font-lock-flush))
+  ;; Give these shortcuts precedence over the general editing bindings.
+  (setq-local minor-mode-overriding-map-alist
+              (assq-delete-all 'google-colab-mode (copy-sequence minor-mode-overriding-map-alist)))
+  (let ((entry '(:eval (google-colab--mode-line))))
+    (setq-local mode-line-misc-info (remove entry mode-line-misc-info))
+    (when google-colab-mode
+      (push (cons 'google-colab-mode google-colab-mode-map) minor-mode-overriding-map-alist)
+      (push entry mode-line-misc-info)
+      (if google-colab--mode-line-timer
+          (google-colab--refresh-session-info (google-colab--session-name))
+        (setq google-colab--mode-line-timer (run-at-time 0 60 #'google-colab--refresh-mode-line)))))
+  (unless (or google-colab-mode (google-colab--mode-line-sessions))
+    (google-colab--refresh-mode-line)))
+
+(defun google-colab--session-command (command pending done &optional arguments)
+  "Run session COMMAND with ARGUMENTS and report PENDING and DONE in the echo area."
+  (process-send-eof
+   (google-colab--run
+    command arguments pending
+    (lambda (status output)
+      (let ((output (string-trim output)))
+        (cond ((not (zerop status)) (message "Colab %s failed (exit %d)\n%s" command status output))
+              ((string-empty-p output) (message "%s" done))
+              (t (message "%s" output))))))))
+
+(defun google-colab-start-session (&optional gpu)
+  "Start a CPU session, or prompt for a GPU model with a prefix argument.
+If the CLI requests initial authentication, sign in from a terminal."
+  (interactive (list (when current-prefix-arg (read-string "Colab GPU model: " "T4"))))
+  (google-colab--session-command "new" "Starting Colab session…" "Colab session started"
+                                 (when gpu (list "--gpu" gpu))))
+
+(defun google-colab-restart-session ()
+  "Restart the session's Python kernel and keep the runtime and its files."
+  (interactive)
+  (google-colab--session-command "restart-kernel" "Restarting Colab kernel…" "Colab kernel restarted"))
+
+(defun google-colab-shutdown-session ()
+  "Stop the Colab session and release its runtime."
+  (interactive)
+  (google-colab--session-command "stop" "Stopping Colab session…" "Colab session stopped"))
+
+(defun google-colab--terminal-command (command)
+  "Run interactive CLI COMMAND in a terminal for the current session."
+  (let ((session (google-colab--session-name))
+        (cli (or (executable-find "colab") (user-error "colab is not available in exec-path"))))
+    (google-colab--ensure-idle session)
+    (require 'term)
+    (let* ((buffer (make-term (google-colab--process-name session) cli nil command "-s" session))
+           (process (get-buffer-process buffer)))
+      (process-put process 'google-colab-command command)
+      (add-function :after (process-sentinel process) (lambda (_process _event) (force-mode-line-update t)))
+      (with-current-buffer buffer
+        (term-char-mode))
+      (pop-to-buffer buffer)
+      (force-mode-line-update t))))
+
+;;;###autoload
+(defun google-colab-auth ()
+  "Authenticate the current Colab session for Google Cloud services.
+Sign in in the browser, then enter the code in the Emacs minibuffer."
+  (interactive)
+  (let ((session (google-colab--session-name)))
+    (when (gethash session google-colab--pending-auth)
+      (user-error "Google Cloud sign-in is already pending. Use M-x google-colab-interrupt to cancel it"))
+    (google-colab--ensure-idle session)
+    (unless (require 'websocket nil t)
+      (user-error "Install the Emacs websocket package to use Colab authentication"))
+    (google-colab--authenticate session)))
+
+(defun google-colab--jupyter-message (connection channel type content &optional parent)
+  "Encode a Jupyter message of TYPE for CONNECTION and CHANNEL.
+Include CONTENT and the optional PARENT header."
+  (json-serialize
+   `((header . ((msg_id . ,(format "%s-%s" connection (random)))
+                (username . "emacs") (session . ,connection) (msg_type . ,type) (version . "5.3")
+                (date . ,(format-time-string "%Y-%m-%dT%H:%M:%SZ" nil t))))
+     (channel . ,channel) (parent_header . ,(or parent (make-hash-table)))
+     (metadata . ,(make-hash-table)) (content . ,content) (buffers . []))))
+
+(defun google-colab--authenticate (session)
+  "Run the Google Cloud authorization flow on SESSION."
+  (pcase-let* ((`(,endpoint ,token) (google-colab--kernel-connection session))
+               (connection (format "%x-%x" (emacs-pid) (random)))
+               (address (concat "wss" (string-remove-prefix "https" (string-remove-suffix "/interrupt" endpoint))
+                                "/channels?session_id=" connection
+                                "&colab-runtime-proxy-token=" (url-hexify-string token)))
+               (request (google-colab--jupyter-message
+                         connection "shell" "execute_request"
+                         `((code . "import os\nos.environ['USE_AUTH_EPHEM'] = '0'\nfrom google.colab import auth\nauth.authenticate_user()")
+                           (silent . :false) (store_history . :false) (allow_stdin . t)
+                           (user_expressions . ,(make-hash-table)) (stop_on_error . t))))
+               (request-id (gethash "msg_id" (gethash "header" (json-parse-string request))))
+               (timer nil)
+               (active-socket nil)
+               (cancelling nil)
+               (finished nil))
+    (cl-labels
+        ((finish (socket result &optional state)
+           (unless finished
+             (setq finished t)
+             (when timer (cancel-timer timer))
+             (remhash session google-colab--pending-auth)
+             (puthash session (or state 'failed) google-colab--auth-results)
+             (when socket (websocket-close socket))
+             (force-mode-line-update t)
+             (message "%s (%s)" result session)))
+         (cancel ()
+           (unless (or finished cancelling)
+             (setq cancelling t)
+             (if (not active-socket)
+                 (message "Cancelling Google Cloud authentication before execution…")
+               (message "Cancelling Google Cloud authentication…")
+               (google-colab--request-interrupt
+                endpoint token
+                (lambda (status)
+                  (unless finished
+                    (if (and (integerp status) (<= 200 status 299))
+                        (progn
+                          (when timer (cancel-timer timer))
+                          (setq timer (run-at-time 10 nil #'finish active-socket "Colab did not confirm cancellation")))
+                      (setq cancelling nil)
+                      (message "Could not cancel Google Cloud authentication (%s)" status))))))))
+         (prompt (socket url header)
+           (unless (or finished cancelling)
+             (condition-case nil
+                 (progn
+                   (browse-url url)
+                   (let ((code (read-passwd "Google Cloud authorization code: ")))
+                     (unless finished
+                       (websocket-send-text socket (google-colab--jupyter-message
+                                                    connection "stdin" "input_reply"
+                                                    `((value . ,(string-trim code))) header))
+                       (message "Waiting for Colab to confirm Google Cloud authentication…"))))
+               (quit (cancel))
+               (error (finish socket "Could not complete the Google Cloud sign-in prompt"))))))
+      (puthash session #'cancel google-colab--pending-auth)
+      (force-mode-line-update t)
+      (message "Starting Google Cloud authentication (%s)…" session)
+      (condition-case nil
+          (let ((socket
+                 (websocket-open
+                  address :nowait t
+                  :custom-header-alist `(("X-Colab-Runtime-Proxy-Token" . ,token)
+                                         ("X-Colab-Client-Agent" . "colab-cli"))
+                  :on-open (lambda (socket)
+                             (setq active-socket socket)
+                             (if cancelling
+                                 (finish socket "Google Cloud authentication cancelled" 'cancelled)
+                               (websocket-send-text socket request)))
+                  :on-message
+                  (lambda (socket frame)
+                    (when-let* ((event (ignore-errors (json-parse-string (websocket-frame-text frame))))
+                                ((hash-table-p event))
+                                (parent (gethash "parent_header" event))
+                                ((and (hash-table-p parent) (equal request-id (gethash "msg_id" parent)))))
+                      (let ((header (gethash "header" event))
+                            (content (gethash "content" event)))
+                        (pcase (gethash "msg_type" header)
+                          ("input_request"
+                           (let ((text (gethash "prompt" content)))
+                             (if (and (stringp text)
+                                      (string-match "https://accounts\\.google\\.com/[^ \t\r\n]+" text))
+                                 (run-at-time 0 nil #'prompt socket (match-string 0 text) header)
+                               (finish socket "Colab returned an unexpected authorization prompt"))))
+                          ("execute_reply"
+                           (cond (cancelling (finish socket "Google Cloud authentication cancelled" 'cancelled))
+                                 ((equal "ok" (gethash "status" content))
+                                  (finish socket "Google Cloud authentication completed" 'success))
+                                 (t (finish socket (format "Google Cloud authentication failed: %s"
+                                                           (or (gethash "ename" content) "kernel error"))))))))))
+                  :on-close (lambda (_socket) (finish nil "Colab authentication connection closed"))
+                  :on-error (lambda (socket _callback _error)
+                              (finish socket "Colab authentication connection failed")))))
+            (unless finished
+              (setq timer (run-at-time 600 nil #'finish socket "Google Cloud authentication timed out"))))
+        (error (finish nil "Could not connect to the Colab kernel for authentication"))))))
+
+;;;###autoload
+(defun google-colab-drivemount ()
+  "Mount Google Drive at /content/drive in the current Colab session.
+Follow the authorization prompts in the terminal that opens."
+  (interactive)
+  (google-colab--terminal-command "drivemount"))
+
+(defun google-colab-session-status ()
+  "Show the current Colab session's status in the echo area."
+  (interactive)
+  (google-colab--session-command "status" "Checking Colab session…" "Colab session status unavailable"))
+
+(defun google-colab-show-session-name ()
+  "Show this buffer's Colab session name in the echo area."
+  (interactive)
+  (message "Colab session: %s" (google-colab--session-name)))
+
+(defun google-colab-use-session (name)
+  "Use session NAME in the current buffer.
+An empty name restores the file-specific session."
+  (interactive (list (read-string "Colab session (empty for this file): " google-colab-session-name)))
+  (setq-local google-colab-session-name (unless (string-empty-p name) name))
+  (when google-colab-mode
+    (google-colab--refresh-session-info (google-colab--session-name))
+    (force-mode-line-update))
+  (message "Colab session for this buffer: %s" (google-colab--session-name)))
+
+(provide 'google-colab)
+;;; google-colab.el ends here
