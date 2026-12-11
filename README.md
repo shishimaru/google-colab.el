@@ -5,6 +5,9 @@ Run `# %%` cells in regular Python files on Google Colab from Emacs.
 tables, and static plots beneath the cell.  The results are Emacs overlays and
 do not become part of the Python file.
 
+<img src="https://colab.research.google.com/img/colab_favicon_256px.png"
+     alt="Google Colab" width="32"> Works with Google Colab
+
 ![Overview of Google Colab mode in Emacs](demo/screenshot.png)
 
 
