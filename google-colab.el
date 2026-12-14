@@ -76,7 +76,38 @@
 Use `google-colab-use-session' to set an override for the current buffer."
   :type '(choice (const :tag "Separate session per file" nil) string))
 
+(defconst google-colab--default-status-symbols
+  '(("Connected" ?✓ . ?+)
+    ("Offline" ?○ . ?o)
+    ("Checking" ?… . ?.)
+    ("Unavailable" ?? . ??)
+    ("Running" ?… . ?.)
+    ("Idle" ?✓ . ?+)
+    ("Interrupting" ?■ . ?!)
+    ("Starting" ?↑ . ?^)
+    ("Stopping" ?↓ . ?v)
+    ("Restarting" ?↻ . ?~)
+    ("Authenticating" ?◇ . ?a)
+    ("Mounting Drive" ?↥ . ?d)
+    ("Unknown" ?— . ?-))
+  "Default mode-line icons and their ASCII fallbacks by status name.")
+
+(defcustom google-colab-mode-line-status-symbols nil
+  "Alist of status names and custom Colab mode-line icons.
+Each value may be a character or a string.  For example,
+`((\"Idle\" . ?·) (\"Running\" . \"Run\"))' changes two runtime icons.
+States without a displayable override use their default icons."
+  :type `(alist :key-type (choice ,@(mapcar (lambda (entry) (list 'const (car entry)))
+                                           google-colab--default-status-symbols))
+                :value-type (choice character string))
+  :set (lambda (variable value)
+         (set-default variable value)
+         (force-mode-line-update t))
+  :group 'google-colab)
+
 (defvar google-colab--session-info (make-hash-table :test 'equal))
+(defvar google-colab--last-cells (make-hash-table :test 'equal)
+  "Markers for the last run started in each Colab session.")
 (defvar google-colab--queues (make-hash-table :test 'equal)
   "Pending runs by session.  A nil entry means the last run is still active.")
 (defvar google-colab--pending-interrupts (make-hash-table :test 'equal))
@@ -259,6 +290,15 @@ When FROM-QUEUE is non-nil, allow execution to advance its own queue."
   (google-colab--remove-output start end)
   (remove-overlays start end 'google-colab-cell-status t))
 
+(defun google-colab--forget-last-cells (&optional start end)
+  "Forget last runs in the current buffer, limited to START through END if set."
+  (maphash (lambda (session location)
+             (when (and (eq (marker-buffer location) (current-buffer))
+                        (or (not start) (and (<= start location) (< location end))))
+               (remhash session google-colab--last-cells)
+               (force-mode-line-update t)))
+           google-colab--last-cells))
+
 (defun google-colab-delete-cell ()
   "Delete the current Python cell and save its source in the kill ring."
   (interactive)
@@ -271,6 +311,7 @@ When FROM-QUEUE is non-nil, allow execution to advance its own queue."
     (when (and location (eq (marker-buffer location) (current-buffer))
                (< start location) (<= location end))
       (set-marker location nil))
+    (google-colab--forget-last-cells start end)
     (google-colab--remove-cell-display start end)
     (kill-region start end)))
 
@@ -840,11 +881,45 @@ AVAILABLE is non-nil when the CLI status command succeeded."
                (when (and available (string-match "^Usage rate: \\([0-9,.]+\\)/hr" output))
                  (match-string 1 output))))))))
 
+(defun google-colab--status-symbol (state)
+  "Return the displayable mode-line icon for STATE as a string."
+  (let* ((name (or state "Unknown"))
+         (override (alist-get name google-colab-mode-line-status-symbols nil nil #'equal))
+         (icon (if (characterp override) (char-to-string override) override)))
+    (if (and (stringp icon) (seq-every-p #'char-displayable-p icon))
+        icon
+      (pcase-let ((`(,symbol . ,fallback)
+                   (alist-get name google-colab--default-status-symbols '(?— . ?-) nil #'equal)))
+        (char-to-string (if (char-displayable-p symbol) symbol fallback))))))
+
+(defun google-colab--jump-to-last-cell (event)
+  "Jump to the last run for the session on the mode line clicked in EVENT."
+  (interactive "e")
+  (let* ((window (posn-window (event-start event)))
+         (session (with-current-buffer (window-buffer window) (google-colab--session-name)))
+         (location (gethash session google-colab--last-cells))
+         (source (and location (marker-buffer location))))
+    (unless source
+      (user-error "No recent Colab cell is available for this session"))
+    (select-window window)
+    (unless (eq source (current-buffer))
+      (pop-to-buffer source))
+    (unless (<= (point-min) location (point-max))
+      (widen))
+    (goto-char location)))
+
+(defvar google-colab--runtime-icon-map
+  (make-mode-line-mouse-map 'mouse-1 #'google-colab--jump-to-last-cell))
+
 (defun google-colab--mode-line ()
   "Format the cached Colab status for the current buffer."
   (let* ((session (google-colab--session-name))
          (info (gethash session google-colab--session-info))
+         (connection (or (car info) "Checking"))
+         (online (equal connection "Connected"))
          (queued (length (gethash session google-colab--queues)))
+         (last-cell (gethash session google-colab--last-cells))
+         (can-jump (and last-cell (marker-buffer last-cell)))
          (process (get-process (google-colab--process-name session)))
          (auth-pending (gethash session google-colab--pending-auth))
          (auth (unless auth-pending (gethash session google-colab--auth-results)))
@@ -857,18 +932,33 @@ AVAILABLE is non-nil when the CLI status command succeeded."
                     ("restart-kernel" "Restarting")
                     ("auth" "Authenticating")
                     ("drivemount" "Mounting Drive")
-                    (_ (nth 2 info)))))
-    (format " Colab[%s]: %s / %s / CU %s%s / %s%s%s " (replace-regexp-in-string "%" "%%" session t t)
-            (or (car info) "Checking") (or (nth 1 info) "—")
-            (or google-colab--compute-units "?")
-            (if google-colab--compute-unit-rate (format " (%s/hr)" google-colab--compute-unit-rate) "")
-            (or running "—")
-            (if (> queued 0) (format " / Queued: %d" queued) "")
-            (pcase auth
-              ('success " / GCP auth: OK")
-              ('cancelled " / GCP auth: Cancelled")
-              ('failed " / GCP auth: Failed")
-              (_ "")))))
+                    (_ (nth 2 info))))
+         (runtime-icon (propertize (google-colab--status-symbol (or running connection)) 'face
+                                   (if (or online (equal running "Running")) 'success 'shadow))))
+    (when can-jump
+      (add-text-properties 0 (length runtime-icon)
+                           (list 'local-map google-colab--runtime-icon-map 'mouse-face 'mode-line-highlight)
+                           runtime-icon))
+    (propertize
+     (replace-regexp-in-string
+      "%" "%%"
+      (format " %s:%s/%s/CU%s%s "
+              (if online (propertize "Colab" 'face 'success) "Colab") runtime-icon
+              (or (nth 1 info) "—") (or google-colab--compute-units "?")
+              (if google-colab--compute-unit-rate (format "(%s/hr)" google-colab--compute-unit-rate) ""))
+      t t)
+     'help-echo
+     (string-join (delq nil (list (format "%s · %s" connection (or running "Unknown runtime state"))
+                                  (format "Session %s" session)
+                                  (when can-jump "Click the runtime icon to jump to the last run")
+                                  (when (> queued 0) (format "Queued runs %d" queued))
+                                  (when google-colab--compute-unit-rate
+                                    (format "Usage rate %s CU/hr" google-colab--compute-unit-rate))
+                                  (pcase auth
+                                    ('success "GCP auth: OK")
+                                    ('cancelled "GCP auth: Cancelled")
+                                    ('failed "GCP auth: Failed"))))
+                  "\n"))))
 
 (defun google-colab--run (command arguments pending finish)
   "Run CLI COMMAND with ARGUMENTS and show PENDING.
@@ -940,9 +1030,9 @@ Older Colab CLI versions can print these tracebacks and exit successfully."
                  "\\(?: +[^\n]*\n\\)*\\(?:SyntaxError\\|IndentationError\\|TabError\\):")
          output))))
 
-(defun google-colab--send-code (code end &optional cell-start)
-  "Run CODE and show its result at END, then advance the session queue.
-When CELL-START is set, clear all output in that cell before sending."
+(defun google-colab--send-code (code start end &optional cell)
+  "Run CODE from START and show its result at END, then advance the queue.
+When CELL is non-nil, clear previous output and show a cell status icon."
   (let ((session (google-colab--session-name))
         (plot (make-temp-file (expand-file-name "emacs-colab-"
                                                (or (getenv "XDG_RUNTIME_DIR") temporary-file-directory))
@@ -982,13 +1072,16 @@ When CELL-START is set, clear all output in that cell before sending."
         (set-marker location nil)
         (delete-file plot)))
     (process-put process 'google-colab-location location)
-    (if cell-start
+    (if cell
         (progn
-          (google-colab--clear-cell-output cell-start end)
-          (setq indicator (google-colab--cell-status-overlay cell-start))
+          (google-colab--clear-cell-output start end)
+          (setq indicator (google-colab--cell-status-overlay start))
           (google-colab--set-cell-status indicator 'running))
       (google-colab--clear-result-at end))
     (process-send-string process code)
+    (puthash session (copy-marker start t) google-colab--last-cells)
+    (add-hook 'kill-buffer-hook #'google-colab--forget-last-cells nil t)
+    (force-mode-line-update t)
     (process-send-eof process)))
 
 (defun google-colab--queue-entry (code start end &optional cell)
@@ -1027,7 +1120,7 @@ When RUNNING is non-nil, keep the active run registered until it finishes."
                     (unless (and (or (not cell) (= start (car bounds)))
                                  (equal (string-trim-right code) (string-trim-right current)))
                       (user-error "The queued Colab code changed"))
-                    (google-colab--send-code code (if cell (cdr bounds) end) (and cell (car bounds))))))))
+                    (google-colab--send-code code start (if cell (cdr bounds) end) cell))))))
         ((error quit)
          (google-colab--discard-queue session)
          (signal (car err) (cdr err)))))))

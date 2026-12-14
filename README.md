@@ -65,13 +65,27 @@ plt.show()
 Run the second cell before the third so that `sales` is defined in the runtime.
 The cell marker shows `…` while queued or running, `✓` on success, `✗` on
 failure, and `■` after an interrupt. Hover over `…` to see if the cell is
-queued or running. The mode line shows the session, connection and runtime
-status, machine type, and compute unit balance when available.
+queued or running. The mode line shows the compute unit balance and hourly usage
+rate when available, for example `Colab:✓/T4/CU12(1.8/hr)`. The Colab label and
+runtime icon use the theme's success color when online. The icon shows `✓` while idle,
+`…` while a cell is running, and a muted `○` when offline. Hover over the mode
+line for the full status names, session name, and usage rate when available.
+Click the icon to jump to the last cell or selection started in that session.
+
+Use `M-x customize-option RET google-colab-mode-line-status-symbols RET` to
+change individual icons. Each override can be a character or a string.
+Unspecified statuses use their defaults.
+
+```emacs-lisp
+(setq google-colab-mode-line-status-symbols
+      '(("Idle" . ?·)
+        ("Running" . "Run")))
+```
 
 While a cell is running, you can submit more cells or selections with the usual
-run commands. Each session runs its queue in submission order. The mode line
-shows how many runs are waiting. An execution error, an interrupt, or a change
-to queued code stops the remaining runs for that session.
+run commands. Each session runs its queue in submission order. Hover over the
+mode line to see how many runs are waiting. An execution error, an interrupt,
+or a change to queued code stops the remaining runs for that session.
 
 The mouse wheel scrolls the Python buffer even when the pointer is over a
 result. Hold Shift while scrolling to move through a long result in place.
@@ -212,9 +226,10 @@ and Cloud Storage.
 
 ![Emacs minibuffer waiting for the Google Cloud authorization code](demo/auth.png)
 
-Wait for the Colab mode line to show `GCP auth: OK` before running cells that
-need Google Cloud credentials. If sign-in fails, the mode line shows
-`GCP auth: Failed`. Press `C-g` at the prompt to cancel.
+Emacs reports the outcome in the echo area. Hover over the Colab mode line to
+check for `GCP auth: OK` before running cells that need Google Cloud credentials.
+If sign-in fails, the tooltip shows `GCP auth: Failed`. Press `C-g` at the
+prompt to cancel.
 
 ## License
 
