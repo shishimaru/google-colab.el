@@ -73,7 +73,12 @@ run commands. Each session runs its queue in submission order. The mode line
 shows how many runs are waiting. An execution error, an interrupt, or a change
 to queued code stops the remaining runs for that session.
 
-Use the mouse wheel over a long inline result to scroll through it.
+The mouse wheel scrolls the Python buffer even when the pointer is over a
+result. Hold Shift while scrolling to move through a long result in place.
+Tables show one line per row. Scroll sideways over a wide table to see more
+columns.
+Over a large plot, hold Shift while scrolling to see more of the plot vertically.
+Scroll sideways to see more of a wide plot.
 Drag across text in an inline result and press `M-w` to copy the selection.
 
 ![Colab session status in the Emacs mode line](demo/modeline.png)
