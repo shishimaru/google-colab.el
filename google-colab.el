@@ -41,6 +41,7 @@
 
 (require 'ansi-color)
 (require 'cl-lib)
+(require 'mwheel)
 (require 'seq)
 (require 'subr-x)
 (require 'url-http)
@@ -84,12 +85,15 @@ Use `google-colab-use-session' to set an override for the current buffer."
 (defvar google-colab--compute-units nil)
 (defvar google-colab--compute-unit-rate nil)
 (defvar google-colab--mode-line-timer nil)
+(defvar google-colab--output-map)
 (defvar google-colab-mode)
 (defvar-local google-colab--automatic-session nil)
 
 (defconst google-colab--cell-marker "^#[ \t]*%%\\(?:[ \t]\\|$\\)")
 (defconst google-colab--directive "^#[ \t]*\\(?:![ \t]*\\([^ \t\n].*\\)\\|%%time[ \t]*\\)$")
 (defconst google-colab--output-properties '(google-colab-output my-colab-output my-colab-plot))
+(defconst google-colab--output-visible-lines 20
+  "Number of lines shown at once for long inline output.")
 
 (defun google-colab--session-name ()
   "Return the explicit or file-specific Colab session name for this buffer."
@@ -391,6 +395,113 @@ When FROM-QUEUE is non-nil, allow execution to advance its own queue."
               (push line formatted))))
         (string-join (nreverse formatted) "\n")))))
 
+(defun google-colab--output-at (position)
+  "Return the inline output overlay and string index at mouse POSITION."
+  (when-let* ((hit (posn-string position))
+              (overlay (get-text-property (cdr hit) 'google-colab-output-overlay (car hit))))
+    (and (overlay-buffer overlay) (cons overlay (cdr hit)))))
+
+(defun google-colab--output-selection-at (position)
+  "Return the closest inline output string boundary at mouse POSITION."
+  (when-let ((hit (google-colab--output-at position)))
+    (let ((x (car (posn-object-x-y position)))
+          (width (car (posn-object-width-height position))))
+      (when (and x width (> (* 2 x) width))
+        (cl-incf (cdr hit))))
+    hit))
+
+(defun google-colab--select-output (event)
+  "Select inline result text by dragging from mouse EVENT."
+  (interactive "e")
+  (pcase (google-colab--output-selection-at (event-start event))
+    (`(,overlay . ,start)
+     (let* ((display (overlay-get overlay 'after-string))
+            (limit (overlay-get overlay 'google-colab-output-text-end))
+            (end start)
+            highlighted
+            done)
+       (when (< start limit)
+         (unwind-protect
+             (track-mouse
+               (while (not done)
+                 (let* ((input (read-event))
+                        (release (eq (event-basic-type input) 'mouse-1)))
+                   (if (or (mouse-movement-p input) release)
+                       (pcase (google-colab--output-selection-at (event-end input))
+                         (`(,target . ,index)
+                          (when (and (eq target overlay) (/= end (min limit index)))
+                            (setq end (min limit index)
+                                  highlighted (copy-sequence display))
+                            (add-face-text-property (min start end) (max start end) 'region nil highlighted)
+                            (overlay-put overlay 'after-string highlighted))))
+                     (push input unread-command-events))
+                   (setq done (or release (not (mouse-movement-p input)))))))
+           (when (and highlighted (eq highlighted (overlay-get overlay 'after-string)))
+             (overlay-put overlay 'after-string display)))
+         (when (and (overlay-buffer overlay) (/= start end))
+           (overlay-put overlay 'after-string highlighted)
+           (let ((selection (substring-no-properties display (min start end) (max start end)))
+                 (map (make-sparse-keymap)))
+             (keymap-set map "M-w" (lambda () (interactive) (kill-new selection) (message "Copied Colab output")))
+             (set-transient-map map nil
+                                (lambda ()
+                                  (when (eq highlighted (overlay-get overlay 'after-string))
+                                    (overlay-put overlay 'after-string display)))))))))))
+
+(defun google-colab--set-output-display (overlay text &optional footer)
+  "Display TEXT and optional FOOTER with margins on the inline output OVERLAY."
+  (let* ((prefix (concat (propertize " " 'cursor t) "\n\n"))
+         (limit (+ (length prefix) (length text)))
+         (display (concat prefix text footer (when (overlay-get overlay 'google-colab-output-at-end) "\n"))))
+    (add-text-properties (length prefix) (+ limit (length footer))
+                         (list 'keymap google-colab--output-map
+                               'google-colab-output-overlay overlay
+                               'help-echo (if footer
+                                              "Scroll to read more. Drag to select, then M-w to copy."
+                                            "Drag to select, then M-w to copy."))
+                         display)
+    (overlay-put overlay 'google-colab-output-text-end limit)
+    (overlay-put overlay 'after-string display)))
+
+(defun google-colab--scroll-output (event lines)
+  "Scroll the inline result at mouse EVENT by LINES.
+If the result cannot scroll farther, scroll the window."
+  (let* ((overlay (car (google-colab--output-at (event-start event))))
+         (output (and overlay (overlay-get overlay 'google-colab-output-lines))))
+    (if output
+        (let* ((first (overlay-get overlay 'google-colab-output-first))
+               (next (max 0 (min (+ first lines) (- (length output) google-colab--output-visible-lines)))))
+          (if (= first next)
+              (mwheel-scroll event)
+            (google-colab--show-output-lines overlay next)))
+      (mwheel-scroll event))))
+
+(defvar-keymap google-colab--output-map
+  "<down-mouse-1>" #'google-colab--select-output
+  "<wheel-up>" (lambda (event) (interactive "e") (google-colab--scroll-output event -3))
+  "<wheel-down>" (lambda (event) (interactive "e") (google-colab--scroll-output event 3))
+  "<mouse-4>" (lambda (event) (interactive "e") (google-colab--scroll-output event -3))
+  "<mouse-5>" (lambda (event) (interactive "e") (google-colab--scroll-output event 3)))
+
+(defun google-colab--show-output-lines (overlay first)
+  "Display a page of output on OVERLAY starting at line index FIRST."
+  (let* ((lines (overlay-get overlay 'google-colab-output-lines))
+         (end (+ first google-colab--output-visible-lines))
+         (text (mapconcat #'identity (seq-subseq lines first end) "\n"))
+         (footer (propertize (format "\nLines %d–%d of %d\n" (1+ first) end (length lines))
+                            'face '(shadow google-colab-output-face))))
+    (overlay-put overlay 'google-colab-output-first first)
+    (google-colab--set-output-display overlay text footer)))
+
+(defun google-colab--render-output (overlay text)
+  "Render TEXT on OVERLAY, with a scrolling area for long results."
+  (let ((lines (split-string (string-remove-suffix "\n" text) "\n")))
+    (if (> (length lines) google-colab--output-visible-lines)
+        (progn
+          (overlay-put overlay 'google-colab-output-lines (vconcat lines))
+          (google-colab--show-output-lines overlay 0))
+      (google-colab--set-output-display overlay text))))
+
 (defun google-colab--show-output (output plot location)
   "Display OUTPUT and the image from PLOT at LOCATION."
   (when-let ((source (marker-buffer location)))
@@ -411,10 +522,8 @@ When FROM-QUEUE is non-nil, allow execution to advance its own queue."
               (add-face-text-property 0 (length text) 'google-colab-output-face t text)
               (let ((overlay (make-overlay (point) (point) nil t t)))
                 (overlay-put overlay 'google-colab-output t)
-                (overlay-put overlay 'after-string
-                             (concat (propertize " " 'cursor t) "\n\n"
-                                     text
-                                     (when (eobp) "\n")))))))))))
+                (overlay-put overlay 'google-colab-output-at-end (eobp))
+                (google-colab--render-output overlay text)))))))))
 
 (defun google-colab--filter (process chunk)
   "Collect output CHUNK from PROCESS."
