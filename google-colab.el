@@ -76,6 +76,8 @@ Use `google-colab-use-session' to set an override for the current buffer."
   :type '(choice (const :tag "Separate session per file" nil) string))
 
 (defvar google-colab--session-info (make-hash-table :test 'equal))
+(defvar google-colab--queues (make-hash-table :test 'equal)
+  "Pending runs by session.  A nil entry means the last run is still active.")
 (defvar google-colab--pending-interrupts (make-hash-table :test 'equal))
 (defvar google-colab--pending-auth (make-hash-table :test 'equal))
 (defvar google-colab--auth-results (make-hash-table :test 'equal))
@@ -106,9 +108,11 @@ Use `google-colab-use-session' to set an override for the current buffer."
   "Return the CLI process name for SESSION."
   (concat "google-colab:" session))
 
-(defun google-colab--ensure-idle (session)
-  "Signal a user error if a Colab command is running for SESSION."
+(defun google-colab--ensure-idle (session &optional from-queue)
+  "Signal a user error if SESSION is busy.
+When FROM-QUEUE is non-nil, allow execution to advance its own queue."
   (when (or (process-live-p (get-process (google-colab--process-name session)))
+            (and (not from-queue) (not (eq (gethash session google-colab--queues 'idle) 'idle)))
             (gethash session google-colab--pending-auth)
             (gethash session google-colab--pending-interrupts))
     (user-error "A Colab command is already running in %s" session)))
@@ -307,19 +311,43 @@ Use `google-colab-use-session' to set an override for the current buffer."
             (overlay-put overlay 'evaporate t)
             overlay)))))
 
+(defun google-colab--cell-status-label (state)
+  "Return the cell header label for execution STATE."
+  (pcase-let* ((`(,symbol ,face ,help)
+                (pcase state
+                  ('queued '("…" shadow "Colab cell queued"))
+                  ('running '("…" shadow "Colab cell running"))
+                  ('success '("✓" success "Last Colab run succeeded"))
+                  ('failed '("✗" error "Last Colab run failed"))
+                  ('interrupted '("■" warning "Colab run ended after an interrupt request"))))
+               (label (propertize (format " %s " symbol)
+                                  'face (list face 'google-colab-cell-separator-face) 'help-echo help)))
+    (put-text-property 0 1 'cursor t label)
+    label))
+
+(defun google-colab--refresh-cell-status (overlay)
+  "Show the running, queued, or last completed status on OVERLAY."
+  (overlay-put overlay 'after-string
+               (if (and (> (or (overlay-get overlay 'google-colab-cell-queued) 0) 0)
+                        (not (overlay-get overlay 'google-colab-cell-running)))
+                   (google-colab--cell-status-label 'queued)
+                 (overlay-get overlay 'google-colab-cell-label))))
+
 (defun google-colab--set-cell-status (overlay state)
   "Display execution STATE beside the cell header covered by OVERLAY."
   (when (and overlay (overlay-buffer overlay))
-    (pcase-let* ((`(,symbol ,face ,help)
-                  (pcase state
-                    ('running '("…" shadow "Colab cell running"))
-                    ('success '("✓" success "Last Colab run succeeded"))
-                    ('failed '("✗" error "Last Colab run failed"))
-                    ('interrupted '("■" warning "Colab run ended after an interrupt request"))))
-                 (label (propertize (format " %s " symbol)
-                                    'face (list face 'google-colab-cell-separator-face) 'help-echo help)))
-      (put-text-property 0 1 'cursor t label)
-      (overlay-put overlay 'after-string label))))
+    (overlay-put overlay 'google-colab-cell-running (eq state 'running))
+    (overlay-put overlay 'google-colab-cell-label (google-colab--cell-status-label state))
+    (google-colab--refresh-cell-status overlay)))
+
+(defun google-colab--change-cell-queued (overlay change)
+  "Adjust the pending run count on OVERLAY by CHANGE and update its label."
+  (when (and overlay (overlay-buffer overlay))
+    (let ((count (or (overlay-get overlay 'google-colab-cell-queued) 0)))
+      (when (zerop count)
+        (overlay-put overlay 'google-colab-cell-label (overlay-get overlay 'after-string)))
+      (overlay-put overlay 'google-colab-cell-queued (+ count change))
+      (google-colab--refresh-cell-status overlay))))
 
 (defun google-colab--format-table (lines columns)
   "Align serialized table LINES with COLUMNS, or return nil if they differ."
@@ -475,6 +503,7 @@ AVAILABLE is non-nil when the CLI status command succeeded."
   "Format the cached Colab status for the current buffer."
   (let* ((session (google-colab--session-name))
          (info (gethash session google-colab--session-info))
+         (queued (length (gethash session google-colab--queues)))
          (process (get-process (google-colab--process-name session)))
          (auth-pending (gethash session google-colab--pending-auth))
          (auth (unless auth-pending (gethash session google-colab--auth-results)))
@@ -488,11 +517,12 @@ AVAILABLE is non-nil when the CLI status command succeeded."
                     ("auth" "Authenticating")
                     ("drivemount" "Mounting Drive")
                     (_ (nth 2 info)))))
-    (format " Colab[%s]: %s / %s / CU %s%s / %s%s " (replace-regexp-in-string "%" "%%" session t t)
+    (format " Colab[%s]: %s / %s / CU %s%s / %s%s%s " (replace-regexp-in-string "%" "%%" session t t)
             (or (car info) "Checking") (or (nth 1 info) "—")
             (or google-colab--compute-units "?")
             (if google-colab--compute-unit-rate (format " (%s/hr)" google-colab--compute-unit-rate) "")
             (or running "—")
+            (if (> queued 0) (format " / Queued: %d" queued) "")
             (pcase auth
               ('success " / GCP auth: OK")
               ('cancelled " / GCP auth: Cancelled")
@@ -510,7 +540,7 @@ Call FINISH with the exit status and output."
          (process-environment (if (equal command "exec")
                                   (cons "COLUMNS=256" process-environment)
                                 process-environment)))
-    (google-colab--ensure-idle session)
+    (google-colab--ensure-idle session (equal command "exec"))
     (let ((process (make-process :name name :connection-type 'pipe :noquery t
                                  :command (append (list "colab" command "-s" session) arguments)
                                  :filter #'google-colab--filter
@@ -569,11 +599,9 @@ Older Colab CLI versions can print these tracebacks and exit successfully."
                  "\\(?: +[^\n]*\n\\)*\\(?:SyntaxError\\|IndentationError\\|TabError\\):")
          output))))
 
-(defun google-colab--send-code (code end &optional on-success cell-start)
-  "Run CODE and show its result at END, then call ON-SUCCESS on success.
+(defun google-colab--send-code (code end &optional cell-start)
+  "Run CODE and show its result at END, then advance the session queue.
 When CELL-START is set, clear all output in that cell before sending."
-  (when (string-blank-p code)
-    (user-error "There is no Colab code to run"))
   (let ((session (google-colab--session-name))
         (plot (make-temp-file (expand-file-name "emacs-colab-"
                                                (or (getenv "XDG_RUNTIME_DIR") temporary-file-directory))
@@ -587,7 +615,8 @@ When CELL-START is set, clear all output in that cell before sending."
                "exec" (list "--output-image" plot) "Running cell on Colab…"
                (lambda (status output)
                  (let ((cancelled (process-get process 'google-colab-cancelled))
-                       (failed (or (not (zerop status)) (google-colab--execution-error-p output))))
+                       (failed (or (not (zerop status)) (google-colab--execution-error-p output)))
+                       completed)
                    (unwind-protect
                        (progn
                          (google-colab--set-cell-status
@@ -599,11 +628,15 @@ When CELL-START is set, clear all output in that cell before sending."
                          (let ((image-notice (regexp-quote (format "[Image saved to: %s]" plot))))
                            (google-colab--show-output
                             (replace-regexp-in-string (concat "^" image-notice "\\(?:\n\\|\\'\\)") "" output)
-                            plot location)))
+                            plot location))
+                         (setq completed t))
                      (set-marker location nil)
-                     (delete-file plot))
-                   (when (and on-success (not failed) (not cancelled))
-                     (funcall on-success))))))
+                     (if (and completed (not failed) (not cancelled))
+                         (condition-case err
+                             (google-colab--run-next session)
+                           (error (message "Colab queue stopped: %s" (error-message-string err))))
+                       (google-colab--discard-queue session))
+                     (delete-file plot))))))
       (unless process
         (set-marker location nil)
         (delete-file plot)))
@@ -617,17 +650,83 @@ When CELL-START is set, clear all output in that cell before sending."
     (process-send-string process code)
     (process-send-eof process)))
 
+(defun google-colab--queue-entry (code start end &optional cell)
+  "Capture CODE between START and END for a queued run.
+When CELL is non-nil, START identifies a whole cell."
+  (when (string-blank-p code)
+    (user-error "There is no Colab code to run"))
+  (list code (copy-marker start t) (copy-marker end) cell nil))
+
+(defun google-colab--discard-queue (session &optional running)
+  "Discard waiting runs for SESSION and update their indicators.
+When RUNNING is non-nil, keep the active run registered until it finishes."
+  (dolist (entry (gethash session google-colab--queues))
+    (google-colab--change-cell-queued (nth 4 entry) -1))
+  (if running
+      (puthash session nil google-colab--queues)
+    (remhash session google-colab--queues)))
+
+(defun google-colab--run-next (session)
+  "Start the oldest pending run for SESSION."
+  (let ((pending (gethash session google-colab--queues)))
+    (if (null pending)
+        (remhash session google-colab--queues)
+      (puthash session (cdr pending) google-colab--queues)
+      (google-colab--change-cell-queued (nth 4 (car pending)) -1)
+      (condition-case err
+          (pcase-let ((`(,code ,start ,end ,cell ,_) (car pending)))
+            (unless (marker-buffer start)
+              (user-error "The queued Colab source buffer was closed"))
+            (with-current-buffer (marker-buffer start)
+              (let ((google-colab-session-name session))
+                (save-excursion
+                  (goto-char start)
+                  (let* ((bounds (and cell (google-colab--cell-bounds)))
+                         (current (if cell (google-colab--cell-code bounds) (google-colab--python-code start end))))
+                    (unless (and (or (not cell) (= start (car bounds)))
+                                 (equal (string-trim-right code) (string-trim-right current)))
+                      (user-error "The queued Colab code changed"))
+                    (google-colab--send-code code (if cell (cdr bounds) end) (and cell (car bounds))))))))
+        ((error quit)
+         (google-colab--discard-queue session)
+         (signal (car err) (cdr err)))))))
+
+(defun google-colab--enqueue (entries)
+  "Append ENTRIES to the current session's execution queue."
+  (let* ((session (google-colab--session-name))
+         (pending (gethash session google-colab--queues 'idle))
+         (idle (eq pending 'idle))
+         (process (google-colab--execution)))
+    (if idle
+        (google-colab--ensure-idle session)
+      (when (or (gethash session google-colab--pending-interrupts)
+                (and process (process-get process 'google-colab-cancelled)))
+        (user-error "A Colab interrupt is already pending")))
+    (dolist (entry entries)
+      (when (nth 3 entry)
+        (let ((overlay (google-colab--cell-status-overlay (nth 1 entry))))
+          (setf (nth 4 entry) overlay)
+          (google-colab--change-cell-queued overlay 1))))
+    (let ((queue (if idle entries (nconc pending entries))))
+      (puthash session queue google-colab--queues)
+      (if idle
+          (google-colab--run-next session)
+        (force-mode-line-update t)
+        (message "Colab queued runs: %d (%s)" (length queue) session)))))
+
 (defun google-colab-run-cell ()
-  "Run the focused # %% cell on Colab."
+  "Run or queue the focused # %% cell on Colab."
   (interactive)
   (let ((bounds (google-colab--cell-bounds)))
-    (google-colab--send-code (google-colab--cell-code bounds) (cdr bounds) nil (car bounds))))
+    (google-colab--enqueue
+     (list (google-colab--queue-entry (google-colab--cell-code bounds) (car bounds) (cdr bounds) t)))))
 
 (defun google-colab-run-selection ()
-  "Run the active selection on Colab."
+  "Run or queue the active selection on Colab."
   (interactive)
   (unless (use-region-p) (user-error "Select Python code to run"))
-  (google-colab--send-code (google-colab--python-code (region-beginning) (region-end)) (region-end)))
+  (let ((start (region-beginning)) (end (region-end)))
+    (google-colab--enqueue (list (google-colab--queue-entry (google-colab--python-code start end) start end)))))
 
 (defun google-colab-send-cell ()
   "Run the active region or current # %% cell on Colab."
@@ -655,19 +754,6 @@ When CELL-START is set, clear all output in that cell before sending."
     (insert "# %%\n\n")
     (backward-char)))
 
-(defun google-colab--run-queue (cells source tick session)
-  "Run CELLS in SOURCE on SESSION while the source modification TICK matches."
-  (if (and (buffer-live-p source) (= tick (buffer-chars-modified-tick source)))
-      (with-current-buffer source
-        (pcase-let ((`(,code ,start ,end) (car cells))
-                    (google-colab-session-name session))
-          (google-colab--send-code
-           code end
-           (when (cdr cells)
-             (lambda () (google-colab--run-queue (cdr cells) source tick session)))
-           start)))
-    (message "Colab run stopped because the source buffer changed")))
-
 (defun google-colab--run-cells (start end)
   "Run the nonempty cells between START and END in order."
   (let (cells)
@@ -677,10 +763,10 @@ When CELL-START is set, clear all output in that cell before sending."
         (let* ((bounds (google-colab--cell-bounds))
                (code (google-colab--cell-code bounds)))
           (unless (string-blank-p code)
-            (push (list code (car bounds) (cdr bounds)) cells))
+            (push (google-colab--queue-entry code (car bounds) (cdr bounds) t) cells))
           (goto-char (cdr bounds)))))
     (unless cells (user-error "There are no nonempty Colab cells to run"))
-    (google-colab--run-queue (nreverse cells) (current-buffer) (buffer-chars-modified-tick) (google-colab--session-name))))
+    (google-colab--enqueue (nreverse cells))))
 
 (defun google-colab-run-cells-before ()
   "Run all nonempty cells above the focused cell."
@@ -762,6 +848,7 @@ When interrupting a cell, stop any queued cells."
         (user-error "A Colab interrupt is already pending"))
       (pcase-let ((`(,endpoint ,token) (google-colab--kernel-connection session)))
         (puthash session t google-colab--pending-interrupts)
+        (google-colab--discard-queue session t)
         (process-put execution 'google-colab-cancelled t)
         (force-mode-line-update t)
         (message "Interrupting Colab cell…")

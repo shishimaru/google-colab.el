@@ -63,9 +63,15 @@ plt.show()
 ```
 
 Run the second cell before the third so that `sales` is defined in the runtime.
-The cell marker shows `…` while running, `✓` on success, `✗` on failure, and `■`
-after an interrupt.  The mode line shows the session, connection and runtime
+The cell marker shows `…` while queued or running, `✓` on success, `✗` on
+failure, and `■` after an interrupt. Hover over `…` to see if the cell is
+queued or running. The mode line shows the session, connection and runtime
 status, machine type, and compute unit balance when available.
+
+While a cell is running, you can submit more cells or selections with the usual
+run commands. Each session runs its queue in submission order. The mode line
+shows how many runs are waiting. An execution error, an interrupt, or a change
+to queued code stops the remaining runs for that session.
 
 ![Colab session status in the Emacs mode line](demo/modeline.png)
 
