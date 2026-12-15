@@ -377,15 +377,28 @@ When FROM-QUEUE is non-nil, allow execution to advance its own queue."
     (google-colab--remove-output (point) (point))
     (point)))
 
+(defun google-colab--align-cell-status (overlay after &rest _)
+  "Align the status OVERLAY with its header AFTER insertion at its end."
+  (when (and after (overlay-buffer overlay))
+    (with-current-buffer (overlay-buffer overlay)
+      (save-restriction
+        (widen)
+        (save-excursion
+          (goto-char (overlay-start overlay))
+          (if (and (bolp) (looking-at google-colab--cell-marker))
+              (move-overlay overlay (point) (line-end-position))
+            (delete-overlay overlay)))))))
+
 (defun google-colab--cell-status-overlay (start)
   "Return the display overlay for the cell header at START."
   (save-excursion
     (goto-char start)
     (when (looking-at google-colab--cell-marker)
       (or (seq-find (lambda (overlay) (overlay-get overlay 'google-colab-cell-status)) (overlays-at start))
-          (let ((overlay (make-overlay start (line-end-position) nil t t)))
+          (let ((overlay (make-overlay start (line-end-position) nil t nil)))
             (overlay-put overlay 'google-colab-cell-status t)
             (overlay-put overlay 'evaporate t)
+            (overlay-put overlay 'insert-behind-hooks '(google-colab--align-cell-status))
             overlay)))))
 
 (defun google-colab--cell-status-label (state)
