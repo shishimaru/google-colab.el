@@ -97,9 +97,106 @@ Drag across text in an inline result and press `M-w` to copy the selection.
 
 ![Colab session status in the Emacs mode line](demo/modeline.png)
 
+## Sections
+
+A bare `# %%` cell can define a section. The first nonblank line is the heading.
+Use `#` for a top-level section, `##` for a subsection, and more hashes for
+deeper levels. Add memo comments and blank lines below the heading. The memo
+stays visible when you fold the section. Titles at levels one through four
+use larger fonts. Deeper titles and memo text use the normal size. Named code
+cells use the title size one level below their enclosing section, or the
+top-level size before the first section. Cells containing Python code or Colab
+directives such as `# !pip install` are executable cells.
+
+```python
+# %%
+# Prepare data
+# Use the Drive export for the latest training data.
+
+# %%
+## Training data
+
+# %% Load training data
+import pandas as pd
+
+train = pd.read_csv("training.csv")
+
+# %%
+### Validate training data
+
+# %% Count missing values
+print(train.isna().sum())
+
+# %%
+#### Column types
+
+# %% Show column types
+print(train.dtypes)
+
+# %%
+## Test data
+
+# %% Load test data
+test = pd.read_csv("test.csv")
+
+# %%
+# Compare datasets
+
+# %% Compare row counts
+print(len(train), len(test))
+```
+
+Imenu shows the same hierarchy in file order:
+
+```text
+Prepare data
+  Training data
+    Load training data
+    Validate training data
+      Count missing values
+      Column types
+        Show column types
+  Test data
+    Load test data
+Compare datasets
+  Compare row counts
+```
+
+Use `M-x google-colab-imenu-section` to jump to a section heading or a named
+code cell such as `# %% Load training data`. Entries appear in file order,
+with indentation for subsections and the named cells they contain. The picker
+selects the section containing point by default. It uses
+built-in Emacs completion by default. If you have Helm installed, set
+`google-colab-section-picker` to `helm` to open a Helm results window.
+
+Use `M-x google-colab-toggle-section` to fold or unfold the section at point.
+`M-x google-colab-toggle-all-sections` folds all sections or unfolds them if
+all sections are already folded.
+Batch run commands skip heading cells.
+
 ## Keyboard shortcuts
 
-The mode ships with an empty keymap. Bind the commands you use in your Emacs init file.
+Org-style speed keys are enabled by default. To disable them, set
+`google-colab-use-speed-keys` to `nil`.
+
+Place point on the first `#` of a `# %%` marker to use these keys.
+
+| Key | Action |
+| --- | --- |
+| `n` / `p` | Go to the next or previous visible cell. |
+| `f` | Go to the next section at the current section's level under the same parent. Before the first section, jump to it. |
+| `b` | From a code cell, go to its enclosing section. From a section, go to its previous sibling. |
+| `u` | From a code cell, go to its enclosing section. From a section, go to its parent. |
+| `N` / `P` | Move the current cell down or up. A folded section moves as a unit among its siblings. |
+| `D` | Delete the current cell or folded section and save its source in the kill ring. |
+| `i` | Interrupt the current execution. |
+| `q` | Clear the current cell's inline output. |
+| Tab | At a section marker, fold or unfold that section. |
+| Shift+Tab | At a section marker, fold all sections, or unfold them if all are folded. |
+
+Tab and Shift+Tab are disabled in executable cells while speed keys are on.
+
+Bindings you add to `google-colab-mode-map` take precedence over speed keys.
 
 ```emacs-lisp
 (with-eval-after-load 'google-colab
@@ -148,9 +245,17 @@ Run these commands with `M-x` or bind them in `google-colab-mode-map`.
 | --- | --- |
 | `google-colab-next-cell` | Move point to the next cell marker. |
 | `google-colab-previous-cell` | Move point to the start of the previous cell. |
+| `google-colab-imenu-section` | Jump to a section heading or named code cell. |
+| `google-colab-up-section` | Jump to the enclosing section from a code cell, or to the parent from a section heading. |
+| `google-colab-next-sibling-section` | Jump to the next sibling of the section containing point. |
+| `google-colab-previous-sibling-section` | Jump to the enclosing section from a code cell, or to the previous sibling from a section heading. |
+| `google-colab-toggle-section` | Fold or unfold the section at point, including its subsections. |
+| `google-colab-toggle-all-sections` | Fold all sections or unfold them if all are folded. |
 | `google-colab-move-cell-next` | Move the current or selected marked cells below the next cell. |
 | `google-colab-move-cell-previous` | Move the current or selected marked cells above the previous cell. |
 | `google-colab-delete-cell` | Delete the current cell and save its source text in the kill ring. |
+| `google-colab-insert-code-cell` | Insert a blank code cell below the current cell with two blank lines of padding. |
+| `google-colab-insert-text-cell` | Prompt for a title and insert a section cell below the current cell with two blank lines of padding. Use a numeric prefix to choose the heading level. |
 | `google-colab-split-cell` | Insert a cell separator at point and move into the new cell. |
 | `google-colab-clear-cell-output` | Clear the inline result of the current cell. |
 | `google-colab-clear-output` | Clear all inline results in the current buffer. |

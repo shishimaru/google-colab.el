@@ -41,12 +41,14 @@
 
 (require 'ansi-color)
 (require 'cl-lib)
+(require 'imenu)
 (require 'mwheel)
 (require 'seq)
 (require 'subr-x)
 (require 'url-http)
 
 (declare-function make-term "term" (name program &optional startfile &rest switches))
+(declare-function helm-comp-read "ext:helm-mode" (prompt collection &rest args))
 (declare-function term-char-mode "term" ())
 (declare-function websocket-open "websocket" (url &rest options))
 (declare-function websocket-send-text "websocket" (websocket text))
@@ -65,16 +67,52 @@
   :group 'google-colab)
 
 (defface google-colab-cell-separator-face
-  '((((class color) (background dark)) :background "gray20" :extend t)
+  '((((class color) (background dark)) :background "gray20" :foreground "gainsboro" :extend t)
     (((class color) (background light)) :background "gray90" :extend t)
     (t :weight bold :extend t))
   "Face for the # %% line that begins a Colab cell."
+  :group 'google-colab)
+
+(defface google-colab-text-cell-face
+  '((((class color) (background dark)) :background "#121b2a" :foreground "gainsboro" :extend t)
+    (((class color) (background light)) :background "#e8f0ff" :extend t)
+    (t :extend t))
+  "Face for Colab text cells that define sections."
+  :group 'google-colab)
+
+(defface google-colab-top-level-text-cell-face
+  '((t :height (lambda (height) (+ height 100))))
+  "Additional font size for top-level Colab section titles."
+  :group 'google-colab)
+
+(defface google-colab-subsection-text-cell-face
+  '((t :height (lambda (height) (+ height 50))))
+  "Additional font size for second-level Colab section titles."
+  :group 'google-colab)
+
+(defface google-colab-deep-section-title-face
+  '((t :height (lambda (height) (+ height 25))))
+  "Additional font size for third- and fourth-level Colab section titles."
   :group 'google-colab)
 
 (defcustom google-colab-session-name nil
   "Explicit Colab session name, or nil to give each file its own session.
 Use `google-colab-use-session' to set an override for the current buffer."
   :type '(choice (const :tag "Separate session per file" nil) string))
+
+(defcustom google-colab-section-picker 'imenu
+  "Interface used by `google-colab-imenu-section'.
+Use Helm when selected and installed.  Otherwise use built-in Imenu."
+  :type '(choice (const :tag "Built-in Imenu" imenu)
+                 (const :tag "Helm" helm)))
+
+(defcustom google-colab-use-speed-keys t
+  "Enable Org-style speed keys in `google-colab-mode'.
+Single-letter commands are active at the start of # %% cell markers."
+  :type 'boolean)
+
+(defvar google-colab--imenu-history nil
+  "Minibuffer history for the Colab Imenu picker.")
 
 (defconst google-colab--default-status-symbols
   '(("Connected" ?✓ . ?+)
@@ -120,8 +158,10 @@ States without a displayable override use their default icons."
 (defvar google-colab--long-output-map)
 (defvar google-colab-mode)
 (defvar-local google-colab--automatic-session nil)
+(defvar-local google-colab--section-levels-before-change nil)
 
 (defconst google-colab--cell-marker "^#[ \t]*%%\\(?:[ \t]\\|$\\)")
+(defconst google-colab--section-heading-regexp "\\(#+\\)[ \t]+\\([^ \t\n].*\\)$")
 (defconst google-colab--directive "^#[ \t]*\\(?:![ \t]*\\([^ \t\n].*\\)\\|%%time[ \t]*\\)$")
 (defconst google-colab--output-properties '(google-colab-output my-colab-output my-colab-plot))
 (defconst google-colab--output-visible-lines 20
@@ -157,25 +197,39 @@ When FROM-QUEUE is non-nil, allow execution to advance its own queue."
   "Return the Colab command process for the current buffer's session."
   (get-process (google-colab--process-name (google-colab--session-name))))
 
-(defun google-colab--find-cell-marker (&optional backward limit)
-  "Find a cell marker up to LIMIT, searching BACKWARD when non-nil."
+(defun google-colab--find-cell-marker (&optional backward limit skip-folded)
+  "Find a cell marker up to LIMIT, searching BACKWARD when non-nil.
+With SKIP-FOLDED non-nil, skip markers inside folded Colab sections."
   (let ((search (if backward #'re-search-backward #'re-search-forward))
         marker)
     (while (and (not marker) (funcall search google-colab--cell-marker limit t))
       (let ((start (match-beginning 0)))
-        (unless (save-excursion (nth 3 (syntax-ppss start)))
+        (unless (or (and skip-folded
+                         (seq-some (lambda (overlay)
+                                     (eq (overlay-get overlay 'invisible) 'google-colab-section))
+                                   (overlays-at start)))
+                    (save-excursion (nth 3 (syntax-ppss start))))
           (setq marker start))))
     marker))
 
 (defun google-colab--font-lock-separator (limit)
   "Find a cell separator up to LIMIT and match its entire line."
   (when-let ((start (google-colab--find-cell-marker nil limit)))
-    (goto-char (min limit (line-beginning-position 2)))
-    (set-match-data (list start (point)))
-    t))
-
-(defconst google-colab--separator-keywords
-  '((google-colab--font-lock-separator (0 'google-colab-cell-separator-face prepend))))
+    (goto-char start)
+    (looking-at google-colab--cell-marker)
+    (goto-char (match-end 0))
+    (let* ((end (min limit (line-beginning-position 2)))
+           (title-beg (progn (skip-chars-forward " \t" (line-end-position)) (point)))
+           (title-end (min limit (save-excursion
+                                   (end-of-line)
+                                   (skip-chars-backward " \t\r" title-beg)
+                                   (point)))))
+      (goto-char end)
+      (set-match-data (if (< title-beg title-end)
+                          (google-colab--title-match-data (1+ (google-colab--section-level-before start))
+                                                          start end title-beg title-end)
+                        (list start end)))
+      t)))
 
 (defun google-colab--cell-start ()
   "Return the start of the current cell, including its marker."
@@ -191,30 +245,345 @@ When FROM-QUEUE is non-nil, allow execution to advance its own queue."
       (forward-line 1)
       (cons start (or (google-colab--find-cell-marker) (point-max))))))
 
+(defun google-colab--section-heading (bounds)
+  "Return the level, title and text end for a section cell at BOUNDS."
+  (save-excursion
+    (goto-char (car bounds))
+    (when (looking-at-p "^#[ \t]*%%[ \t]*$")
+      (forward-line 1)
+      (let ((end (cdr bounds)))
+        (skip-chars-forward " \t\n\r" end)
+        (when (and (< (point) end)
+                   (bolp)
+                   (not (looking-at-p google-colab--directive))
+                   (looking-at google-colab--section-heading-regexp))
+          (let ((level (length (match-string 1)))
+                (title (string-trim (match-string-no-properties 2)))
+                (text-end (match-end 0)))
+            (goto-char text-end)
+            (skip-chars-forward " \t\n\r" end)
+            (while (and (< (point) end) (looking-at-p "#")
+                        (not (looking-at-p google-colab--directive)))
+              (end-of-line)
+              (setq text-end (point))
+              (skip-chars-forward " \t\n\r" end))
+            (when (= (point) end)
+              (list level title text-end))))))))
+
+(defun google-colab--text-cell-bounds ()
+  "Return the bounds of the section heading cell at point, if any."
+  (save-excursion
+    (goto-char (google-colab--cell-start))
+    (when (looking-at-p "^#[ \t]*%%[ \t]*$")
+      (let ((bounds (google-colab--cell-bounds)))
+        (when (google-colab--section-heading bounds)
+          bounds)))))
+
+(defun google-colab--section-level-before (position)
+  "Return the preceding section's level before POSITION, or zero."
+  (save-excursion
+    (goto-char position)
+    (let ((end position)
+          marker heading)
+      (while (and (not heading) (setq marker (google-colab--find-cell-marker t)))
+        (setq heading (google-colab--section-heading (cons marker end))
+              end marker))
+      (or (car heading) 0))))
+
+(defun google-colab--title-match-data (level beg end title-beg title-end)
+  "Return fontification matches for a LEVEL title from TITLE-BEG to TITLE-END.
+BEG and END delimit the whole span."
+  (pcase level
+    (1 (list beg end title-beg title-end))
+    (2 (list beg end nil nil title-beg title-end))
+    ((or 3 4) (list beg end nil nil nil nil title-beg title-end))
+    (_ (list beg end))))
+
+(defun google-colab--text-cell-match-data (body-start beg end)
+  "Return matches for the text cell between BEG and END.
+Search for its title from BODY-START."
+  (save-excursion
+    (goto-char body-start)
+    (skip-chars-forward " \t\n\r" end)
+    (or (when (and (< (point) end) (looking-at google-colab--section-heading-regexp))
+          (let* ((level (length (match-string 1)))
+                 (title-beg (max beg (match-beginning 2)))
+                 (title-end (min end (+ (match-beginning 2)
+                                        (length (string-trim-right (match-string-no-properties 2)))))))
+            (when (< title-beg title-end)
+              (google-colab--title-match-data level beg end title-beg title-end))))
+        (list beg end))))
+
+(defun google-colab--font-lock-text-cell (limit)
+  "Match the next portion of a text cell body up to LIMIT."
+  (let ((start (point))
+        bounds)
+    (while (and (< (point) limit) (not bounds))
+      (setq bounds (google-colab--text-cell-bounds))
+      (unless bounds
+        (end-of-line)
+        (unless (and (< (point) limit) (google-colab--find-cell-marker nil limit))
+          (goto-char limit))))
+    (when bounds
+      (let* ((marker (car bounds))
+             (body-start (save-excursion (goto-char marker) (line-beginning-position 2)))
+             (beg (max start body-start))
+             (end (min limit (cdr bounds))))
+        (put-text-property (max start marker) end 'font-lock-multiline t)
+        (goto-char end)
+        (when (< beg end)
+          (set-match-data (google-colab--text-cell-match-data body-start beg end))
+          t)))))
+
+(defconst google-colab--cell-keywords
+  '((google-colab--font-lock-separator
+     (0 'google-colab-cell-separator-face prepend)
+     (1 'google-colab-top-level-text-cell-face prepend t)
+     (2 'google-colab-subsection-text-cell-face prepend t)
+     (3 'google-colab-deep-section-title-face prepend t))
+    (google-colab--font-lock-text-cell
+     (0 'google-colab-text-cell-face prepend)
+     (1 'google-colab-top-level-text-cell-face prepend t)
+     (2 'google-colab-subsection-text-cell-face prepend t)
+     (3 'google-colab-deep-section-title-face prepend t))))
+
+(defun google-colab--section-levels-in-change (beg end)
+  "Return the section marker positions and levels touched by BEG through END."
+  (save-excursion
+    (goto-char (max (point-min) (1- beg)))
+    (let ((bounds (google-colab--cell-bounds))
+          levels)
+      (while bounds
+        (when-let ((heading (google-colab--section-heading bounds)))
+          (push (cons (car bounds) (car heading)) levels))
+        (setq bounds (when (and (<= (cdr bounds) end) (< (cdr bounds) (point-max)))
+                       (goto-char (cdr bounds))
+                       (google-colab--cell-bounds))))
+      levels)))
+
+(defun google-colab--remember-section-levels (beg end)
+  "Record the section levels affected by an edit between BEG and END."
+  (when font-lock-mode
+    (save-match-data
+      (setq google-colab--section-levels-before-change (google-colab--section-levels-in-change beg end)))))
+
+(defun google-colab--refontify-text-cell (beg end _old-length)
+  "Refresh text cells near the edit between BEG and END."
+  (when font-lock-mode
+    (save-match-data
+      (unless (equal google-colab--section-levels-before-change (google-colab--section-levels-in-change beg end))
+        (font-lock-flush beg (point-max)))
+      (save-excursion
+        ;; Editing a separator can turn the preceding cell into a heading.
+        (goto-char (max (point-min) (1- beg)))
+        (let ((bounds (google-colab--text-cell-bounds)))
+          (when bounds
+            (font-lock-flush (car bounds) (cdr bounds)))
+          (unless (and bounds (< end (cdr bounds)))
+            (goto-char end)
+            (when-let ((bounds (google-colab--text-cell-bounds)))
+              (font-lock-flush (car bounds) (cdr bounds)))))))))
+
+(defun google-colab--sections (&optional include-named-cells)
+  "Return section entries in buffer order, with each cell's start position.
+When INCLUDE-NAMED-CELLS is non-nil, also include titled code cells with nil level."
+  (save-excursion
+    (goto-char (point-min))
+    (let (sections)
+      (while (< (point) (point-max))
+        (let* ((bounds (google-colab--cell-bounds))
+               (heading (google-colab--section-heading bounds)))
+          (cond
+           (heading (push (cons (car bounds) heading) sections))
+           ((and include-named-cells (looking-at google-colab--cell-marker))
+            (let ((title (string-trim (buffer-substring-no-properties (match-end 0) (line-end-position)))))
+              (unless (string-empty-p title)
+                (push (list (car bounds) nil title nil) sections)))))
+          (goto-char (cdr bounds))))
+      (nreverse sections))))
+
+(defun google-colab--section-index ()
+  "Return an Imenu index of sections and named cells in outline order."
+  (let ((used (make-hash-table :test 'equal))
+        (origin (point))
+        parents entries current)
+    (dolist (section (google-colab--sections t))
+      (pcase-let ((`(,start ,level ,title ,_) section))
+        (when level
+          (while (and parents (>= (car parents) level))
+            (pop parents)))
+        (let* ((label (concat (make-string (* 2 (length parents)) ?\s) title))
+               (name label))
+          (while (gethash name used)
+            (setq name (format "%s [%d]" label (cl-incf (gethash label used)))))
+          (puthash name 1 used)
+          (push (cons name (copy-marker start)) entries))
+        (when level
+          (push level parents)
+          (when (<= start origin)
+            (setq current (caar entries))))))
+    (when current
+      (put-text-property 0 (length current) 'google-colab-imenu-current-section t current))
+    (nreverse entries)))
+
+(defun google-colab--goto-section (name position)
+  "Jump to the Imenu entry NAME at POSITION and reveal its heading."
+  (imenu-default-goto-function name position)
+  (dolist (overlay (overlays-at (point)))
+    (when (eq (overlay-get overlay 'invisible) 'google-colab-section)
+      (delete-overlay overlay))))
+
+(defun google-colab-imenu-section ()
+  "Select a Colab section or named code cell and jump to it.
+Start with the section containing point selected.
+Use the interface specified by `google-colab-section-picker'."
+  (interactive)
+  (let* ((index (google-colab--section-index))
+         (current (car (seq-find (lambda (entry)
+                                   (get-text-property 0 'google-colab-imenu-current-section (car entry)))
+                                 index)))
+         (prompt "Colab section or cell"))
+    (unless index (user-error "No Colab sections or named cells in this buffer"))
+    (when-let* ((choice (if (and (eq google-colab-section-picker 'helm) (require 'helm-mode nil t))
+                            (helm-comp-read (concat prompt ": ") (mapcar #'car index)
+                                            :must-match t :nomark t :name "Colab sections and cells"
+                                            :preselect (when current (concat "^" (regexp-quote current) "$"))
+                                            :buffer "*helm Colab sections*")
+                          (let ((completions-sort nil)
+                                (completion-extra-properties '(:category imenu))
+                                (default (when current (substring-no-properties current))))
+                            (completing-read (format-prompt prompt default) index nil t
+                                             nil 'google-colab--imenu-history default))))
+                (entry (assoc choice index)))
+      (imenu (list (car entry) (cdr entry) #'google-colab--goto-section)))))
+
+(defun google-colab--navigate-section (direction)
+  "Go from the current section in DIRECTION: up, next or previous."
+  (let ((start (google-colab--cell-start))
+        (sections (google-colab--sections))
+        previous)
+    (while (and sections (<= (caar sections) start))
+      (push (pop sections) previous))
+    (let* ((current (pop previous))
+           (level (nth 1 current))
+           (forward (eq direction 'next))
+           (parent (eq direction 'up))
+           (target (cond
+                    ((not current) (and forward (car sections)))
+                    ((and (not forward) (< (car current) start)) current)
+                    (t (seq-find (lambda (section)
+                                   (if parent (< (nth 1 section) level) (<= (nth 1 section) level)))
+                                 (if forward sections previous))))))
+      (unless (and target (or (not level) parent (= (nth 1 target) level)))
+        (user-error (pcase direction
+                      ('up "No parent Colab section")
+                      ('next "No next Colab section at this level")
+                      ('previous "No previous Colab section at this level"))))
+      (google-colab--goto-section (nth 2 target) (car target)))))
+
+(defun google-colab-up-section ()
+  "Go to the enclosing section from a code cell, or to a section's parent."
+  (interactive)
+  (google-colab--navigate-section 'up))
+
+(defun google-colab-next-sibling-section ()
+  "Go to the next Colab section at the same level under the same parent.
+Before the first section, go to that first section."
+  (interactive)
+  (google-colab--navigate-section 'next))
+
+(defun google-colab-previous-sibling-section ()
+  "Go to the enclosing section from a code cell.
+From a section heading, go to the previous sibling at the same level."
+  (interactive)
+  (google-colab--navigate-section 'previous))
+
+(defun google-colab--open-section-on-edit (overlay after &rest _)
+  "Open the section covered by OVERLAY before editing its folded text."
+  (unless after
+    (delete-overlay overlay)))
+
+(defun google-colab--fold-section (start next)
+  "Fold after section text at START up to section NEXT or the buffer end."
+  (let ((end (if next (1- (car next)) (point-max))))
+    (when (< start end)
+      (add-to-invisibility-spec '(google-colab-section . t))
+      (let ((overlay (make-overlay start end)))
+        (overlay-put overlay 'invisible 'google-colab-section)
+        (overlay-put overlay 'modification-hooks '(google-colab--open-section-on-edit))
+        (overlay-put overlay 'insert-in-front-hooks '(google-colab--open-section-on-edit))
+        (overlay-put overlay 'isearch-open-invisible #'delete-overlay)
+        overlay))))
+
+(defun google-colab--section-fold-at (start)
+  "Return the section fold that begins at START, if any."
+  (seq-find (lambda (overlay)
+              (and (= start (overlay-start overlay))
+                   (eq (overlay-get overlay 'invisible) 'google-colab-section)))
+            (overlays-at start)))
+
+(defun google-colab-toggle-section ()
+  "Fold or unfold the Colab section containing point, including subsections."
+  (interactive)
+  (let ((sections (google-colab--sections))
+        section)
+    (while (and sections (<= (caar sections) (point)))
+      (setq section (pop sections)))
+    (unless section (user-error "No Colab section at point"))
+    (pcase-let* ((`(,_ ,level ,_ ,start) section)
+                 (next (seq-find (lambda (entry) (<= (nth 1 entry) level)) sections))
+                 (fold (google-colab--section-fold-at start)))
+      (if fold
+          (delete-overlay fold)
+        (when (google-colab--fold-section start next)
+          (goto-char start))))))
+
+(defun google-colab-toggle-all-sections ()
+  "Fold all Colab sections, or unfold them if all are already folded."
+  (interactive)
+  (let ((sections (google-colab--sections))
+        folded)
+    (unless sections (user-error "No Colab sections in this buffer"))
+    (while sections
+      (pcase-let ((`(,marker ,level ,_ ,start) (pop sections)))
+        (while (and sections (> (nth 1 (car sections)) level))
+          (pop sections))
+        (unless (google-colab--section-fold-at start)
+          (when-let ((fold (google-colab--fold-section start (car sections))))
+            (setq folded t)
+            (when (and (<= start (point)) (< (point) (overlay-end fold)))
+              (goto-char marker))))))
+    (unless folded
+      (dolist (overlay (overlays-in (point-min) (point-max)))
+        (when (eq (overlay-get overlay 'invisible) 'google-colab-section)
+          (delete-overlay overlay))))))
+
 (defun google-colab-next-cell ()
-  "Move to the marker of the next Python cell."
+  "Move to the next Python cell marker outside folded Colab sections."
   (interactive)
   (goto-char (or (save-excursion
                    (end-of-line)
-                   (google-colab--find-cell-marker))
+                   (google-colab--find-cell-marker nil nil t))
                  (user-error "No next Colab cell"))))
 
 (defun google-colab-previous-cell ()
-  "Move to the start of the previous Python cell."
+  "Move to the previous Python cell outside folded Colab sections."
   (interactive)
   (goto-char (or (save-excursion
                    (goto-char (google-colab--cell-start))
-                   (or (google-colab--find-cell-marker t)
+                   (or (google-colab--find-cell-marker t nil t)
                        (unless (or (bobp)
                                    (string-blank-p (buffer-substring-no-properties (point-min) (point))))
                          (point-min))))
                  (user-error "No previous Colab cell"))))
 
-(defun google-colab--transpose-cells (start middle end)
-  "Swap adjacent cells at START and MIDDLE, ending at END."
+(defun google-colab--transpose-cells (start middle end &optional keep-folds)
+  "Swap adjacent blocks at START and MIDDLE, ending at END.
+When KEEP-FOLDS is non-nil, move section folds within the blocks."
   ;; Leave the separator and any final newline in place.
   (let* ((right-end (if (eq (char-before end) ?\n) (1- end) end))
          (new-middle (+ start (- right-end middle) 1))
+         (buffer-end (and keep-folds (save-restriction (widen) (point-max))))
          (new-position (lambda (position)
                          (+ position (if (< position middle) (- new-middle start) (- start middle)))))
          (cursor (funcall new-position (min (point) right-end)))
@@ -223,10 +592,20 @@ When FROM-QUEUE is non-nil, allow execution to advance its own queue."
          (pending (and location (eq (marker-buffer location) (current-buffer)) (marker-position location)))
          results)
     (dolist (overlay (overlays-in start end))
-      (when (or (overlay-get overlay 'google-colab-cell-status)
-                (seq-some (lambda (property) (overlay-get overlay property)) google-colab--output-properties))
-        (push (list overlay (funcall new-position (overlay-start overlay))
-                    (funcall new-position (overlay-end overlay))) results)))
+      (let ((from (overlay-start overlay))
+            (to (overlay-end overlay)))
+        (cond
+         ((or (overlay-get overlay 'google-colab-cell-status)
+              (seq-some (lambda (property) (overlay-get overlay property)) google-colab--output-properties))
+          (push (list overlay (funcall new-position from) (funcall new-position to)) results))
+         ((and keep-folds (eq (overlay-get overlay 'invisible) 'google-colab-section)
+               (<= start from) (<= to end))
+          ;; Leave the newline before the next heading visible.
+          (let ((new-end (cond ((and (< from middle) (= to (1- middle)))
+                                (if (= end buffer-end) end (1- end)))
+                               ((and (>= from middle) (>= to right-end)) (1- new-middle))
+                               (t (funcall new-position to)))))
+            (push (list overlay (funcall new-position from) new-end) results))))))
     (atomic-change-group
       (unless (eq buffer-undo-list t)
         (push (list 'apply #'google-colab--remove-cell-display start end) buffer-undo-list))
@@ -270,15 +649,48 @@ When FROM-QUEUE is non-nil, allow execution to advance its own queue."
           (set-mark moved-end))
         (activate-mark)))))
 
-(defun google-colab-move-cell-next ()
-  "Move the current or selected marked cells below the next cell."
-  (interactive)
-  (google-colab--move-cell nil))
+(defun google-colab--move-folded-section (backward)
+  "Move a folded heading's section among its siblings, BACKWARD if non-nil.
+Return non-nil if a folded section was moved."
+  (unless (use-region-p)
+    (let ((bounds (google-colab--cell-bounds)))
+      (when-let* ((heading (google-colab--section-heading bounds))
+                  (fold (google-colab--section-fold-at (nth 2 heading))))
+        (let* ((start (car bounds))
+               (level (car heading))
+               (sections (seq-filter (lambda (section) (<= (nth 1 section) level))
+                                     (save-restriction (widen) (google-colab--sections))))
+               previous)
+          (while (and sections (< (caar sections) start))
+            (setq previous (pop sections)))
+          (unless (eql (caar sections) start)
+            (user-error "The folded section is outside the accessible buffer"))
+          (let* ((next (cadr sections))
+                 (sibling (if backward previous next))
+                 (left (if backward (car sibling) start))
+                 (middle (if backward start (car sibling)))
+                 (following (if backward next (nth 2 sections)))
+                 (right (or (car following) (save-restriction (widen) (point-max)))))
+            (unless (eql (nth 1 sibling) level)
+              (user-error "No %s Colab section at this level" (if backward "previous" "next")))
+            (unless (<= (point-min) left right (point-max))
+              (user-error "The section move extends beyond the accessible buffer"))
+            (google-colab--transpose-cells left middle right t)))
+        t))))
 
-(defun google-colab-move-cell-previous ()
-  "Move the current or selected marked cells above the previous cell."
+(defun google-colab-move-cell-next (&optional include-folded-section)
+  "Move the current or selected marked cells below the next cell.
+With INCLUDE-FOLDED-SECTION non-nil, move a folded section after its next sibling."
   (interactive)
-  (google-colab--move-cell t))
+  (unless (and include-folded-section (google-colab--move-folded-section nil))
+    (google-colab--move-cell nil)))
+
+(defun google-colab-move-cell-previous (&optional include-folded-section)
+  "Move the current or selected marked cells above the previous cell.
+With INCLUDE-FOLDED-SECTION non-nil, move a folded section before its previous sibling."
+  (interactive)
+  (unless (and include-folded-section (google-colab--move-folded-section t))
+    (google-colab--move-cell t)))
 
 (defun google-colab--remove-output (start end)
   "Remove inline Colab overlays between START and END."
@@ -299,21 +711,90 @@ When FROM-QUEUE is non-nil, allow execution to advance its own queue."
                (force-mode-line-update t)))
            google-colab--last-cells))
 
-(defun google-colab-delete-cell ()
-  "Delete the current Python cell and save its source in the kill ring."
+(defun google-colab-delete-cell (&optional include-folded-section)
+  "Delete the current Python cell and save its source in the kill ring.
+With INCLUDE-FOLDED-SECTION non-nil, also delete the contents of a
+folded section when its heading cell is current."
   (interactive)
   (barf-if-buffer-read-only)
   (let* ((bounds (google-colab--cell-bounds))
          (start (car bounds))
-         (end (cdr bounds))
+         (fold (when-let ((heading (and include-folded-section (google-colab--section-heading bounds))))
+                 (google-colab--section-fold-at (nth 2 heading))))
+         (end (if fold
+                  (save-restriction
+                    (widen)
+                    ;; The fold leaves the newline before the next heading visible.
+                    (min (point-max) (1+ (overlay-end fold))))
+                (cdr bounds)))
          (process (google-colab--execution))
          (location (and process (process-get process 'google-colab-location))))
+    (when (> end (point-max))
+      (user-error "The folded section extends beyond the accessible buffer"))
     (when (and location (eq (marker-buffer location) (current-buffer))
                (< start location) (<= location end))
       (set-marker location nil))
     (google-colab--forget-last-cells start end)
     (google-colab--remove-cell-display start end)
     (kill-region start end)))
+
+(defun google-colab--cell-leading-padding ()
+  "Return the newlines needed for two blank lines before point."
+  (unless (bobp)
+    (save-excursion
+      (let ((remaining 2)
+            (line (if (bolp) -1 0)))
+        (while (and (> remaining 0)
+                    (= (forward-line line) 0)
+                    (looking-at-p "[ \t]*$"))
+          (cl-decf remaining)
+          (setq line -1))
+        (make-string remaining ?\n)))))
+
+(defun google-colab--insert-cell-at (position body &optional pad)
+  "Insert a cell with BODY at POSITION and leave point at the end of BODY.
+With PAD non-nil, leave two blank lines around the inserted cell."
+  (barf-if-buffer-read-only)
+  (when (save-excursion (nth 3 (syntax-ppss position)))
+    (user-error "Close the Python string before inserting a cell"))
+  (google-colab--goto-section nil position)
+  (let ((suffix (cond ((not pad) "\n")
+                      ((string-empty-p body) "\n\n")
+                      (t "\n\n\n")))
+        (outputs (seq-filter (lambda (overlay) (overlay-get overlay 'google-colab-output-at-end))
+                             (overlays-in position position))))
+    (insert (concat (unless (bolp) "\n")
+                    (when pad (google-colab--cell-leading-padding))
+                    "# %%\n" body suffix))
+    ;; An output at the old buffer end belongs to the preceding cell.
+    (dolist (overlay outputs)
+      (move-overlay overlay position position)
+      (overlay-put overlay 'google-colab-output-at-end nil)
+      (when-let ((display (overlay-get overlay 'after-string)))
+        (overlay-put overlay 'after-string (string-remove-suffix "\n" display))))
+    (deactivate-mark)
+    (backward-char (length suffix))))
+
+(defun google-colab-insert-code-cell ()
+  "Insert a blank code cell below the current cell with two blank lines of padding."
+  (interactive)
+  (google-colab--insert-cell-at (cdr (google-colab--cell-bounds)) "" t))
+
+(defun google-colab-insert-text-cell (title &optional level)
+  "Insert a text cell below the current cell with heading TITLE and padding.
+With a numeric prefix argument, use LEVEL as the heading depth."
+  (interactive (list (read-string "Colab section title: ") (prefix-numeric-value current-prefix-arg)))
+  (setq title (string-trim title)
+        level (or level 1))
+  (unless (and (integerp level) (> level 0))
+    (user-error "The section level must be a positive integer"))
+  (unless (and (not (string-empty-p title)) (not (string-match-p "[\r\n]" title)))
+    (user-error "Enter a nonempty section title on one line"))
+  (let ((heading (concat (make-string level ?#) " " title)))
+    (when (or (string-match-p google-colab--cell-marker heading)
+              (string-match-p google-colab--directive heading))
+      (user-error "The title would create a cell marker or Colab directive"))
+    (google-colab--insert-cell-at (cdr (google-colab--cell-bounds)) (concat heading "\n# ") t)))
 
 (defun google-colab-split-cell ()
   "Split the current Python cell at point and move into the new cell."
@@ -1057,12 +1538,14 @@ Call FINISH with the exit status and output."
       (apply #'concat (nreverse chunks)))))
 
 (defun google-colab--cell-code (bounds)
-  "Return the code between BOUNDS, skipping the cell marker."
-  (save-excursion
-    (goto-char (car bounds))
-    (when (looking-at google-colab--cell-marker)
-      (forward-line 1))
-    (google-colab--python-code (point) (cdr bounds))))
+  "Return the code between BOUNDS, or an empty string for section cells."
+  (if (google-colab--section-heading bounds)
+      ""
+    (save-excursion
+      (goto-char (car bounds))
+      (when (looking-at google-colab--cell-marker)
+        (forward-line 1))
+      (google-colab--python-code (point) (cdr bounds)))))
 
 (defun google-colab--execution-error-p (output)
   "Return non-nil if OUTPUT contain an IPython error traceback.
@@ -1214,8 +1697,10 @@ When RUNNING is non-nil, keep the active run registered until it finishes."
 (defun google-colab-run-cell-and-next ()
   "Run the current Colab cell and move to the next cell marker, if any."
   (interactive)
-  (let ((next (cdr (google-colab--cell-bounds))))
-    (google-colab-run-cell)
+  (let* ((bounds (google-colab--cell-bounds))
+         (next (cdr bounds)))
+    (unless (google-colab--section-heading bounds)
+      (google-colab-run-cell))
     (when (< next (point-max))
       (deactivate-mark)
       (goto-char next))))
@@ -1226,11 +1711,7 @@ When RUNNING is non-nil, keep the active run registered until it finishes."
   (barf-if-buffer-read-only)
   (let ((end (cdr (google-colab--cell-bounds))))
     (google-colab-run-cell)
-    (deactivate-mark)
-    (goto-char end)
-    (unless (bolp) (insert "\n"))
-    (insert "# %%\n\n")
-    (backward-char)))
+    (google-colab--insert-cell-at end "")))
 
 (defun google-colab--run-cells (start end)
   "Run the nonempty cells between START and END in order."
@@ -1342,13 +1823,82 @@ When interrupting a cell, stop any queued cells."
 (defvar-keymap google-colab-mode-map
   :doc "User-defined shortcuts for `google-colab-mode'.")
 
+(defun google-colab--speed-cell-key (command)
+  "Enable speed key COMMAND at the start of a Colab cell marker."
+  (when (and google-colab-use-speed-keys
+             (bolp)
+             (looking-at-p google-colab--cell-marker)
+             (not (nth 3 (syntax-ppss))))
+    command))
+
+(defun google-colab-speed-folding-key (command)
+  "Return the speed key binding for folding COMMAND at point.
+Return `ignore' in a code cell, and nil when no binding applies."
+  (when google-colab-use-speed-keys
+    (let ((bounds (google-colab--text-cell-bounds)))
+      (cond ((eql (point) (car bounds)) command)
+            ((not bounds) #'ignore)))))
+
+(defun google-colab-speed-toggle-section ()
+  "Toggle the Colab section and keep point on its marker."
+  (interactive)
+  (save-excursion
+    (google-colab-toggle-section)))
+
+(defun google-colab--speed-delete-cell ()
+  "Delete the Colab cell, including its folded section if present."
+  (interactive)
+  (google-colab-delete-cell t))
+
+(defun google-colab--speed-move-cell-next ()
+  "Move the current Colab cell or folded section down."
+  (interactive)
+  (google-colab-move-cell-next t))
+
+(defun google-colab--speed-move-cell-previous ()
+  "Move the current Colab cell or folded section up."
+  (interactive)
+  (google-colab-move-cell-previous t))
+
+(defvar google-colab-speed-key-map
+  (let ((map (make-sparse-keymap)))
+    (dolist (binding '(("n" . google-colab-next-cell)
+                       ("p" . google-colab-previous-cell)
+                       ("f" . google-colab-next-sibling-section)
+                       ("b" . google-colab-previous-sibling-section)
+                       ("u" . google-colab-up-section)
+                       ("i" . google-colab-interrupt)
+                       ("q" . google-colab-clear-cell-output)
+                       ("N" . google-colab--speed-move-cell-next)
+                       ("P" . google-colab--speed-move-cell-previous)
+                       ("D" . google-colab--speed-delete-cell)))
+      (keymap-set map (car binding)
+                  (list 'menu-item "" (cdr binding) :filter #'google-colab--speed-cell-key)))
+    (dolist (key '("TAB" "<tab>"))
+      (keymap-set map key
+                  '(menu-item "" google-colab-speed-toggle-section :filter google-colab-speed-folding-key)))
+    (dolist (key '("<backtab>" "S-<tab>"))
+      (keymap-set map key
+                  '(menu-item "" google-colab-toggle-all-sections :filter google-colab-speed-folding-key)))
+    map)
+  "Optional speed keys for `google-colab-mode'.")
+
 ;;;###autoload
 (define-minor-mode google-colab-mode
-  "Enable Colab shortcuts, cell separator highlighting, and mode-line status."
+  "Enable Colab shortcuts, cell highlighting, and mode-line status."
   :keymap google-colab-mode-map
-  (font-lock-remove-keywords nil google-colab--separator-keywords)
-  (when google-colab-mode
-    (font-lock-add-keywords nil google-colab--separator-keywords 'append))
+  (font-lock-remove-keywords nil google-colab--cell-keywords)
+  (if google-colab-mode
+      (progn
+        (font-lock-add-keywords nil google-colab--cell-keywords 'append)
+        (add-hook 'before-change-functions #'google-colab--remember-section-levels nil t)
+        (add-hook 'after-change-functions #'google-colab--refontify-text-cell t t))
+    (remove-hook 'before-change-functions #'google-colab--remember-section-levels t)
+    (remove-hook 'after-change-functions #'google-colab--refontify-text-cell t)
+    (save-restriction
+      (widen)
+      (remove-overlays (point-min) (point-max) 'invisible 'google-colab-section)
+      (remove-from-invisibility-spec '(google-colab-section . t))))
   (when font-lock-mode
     (font-lock-flush))
   ;; Give these shortcuts precedence over the general editing bindings.
@@ -1357,7 +1907,9 @@ When interrupting a cell, stop any queued cells."
   (let ((entry '(:eval (google-colab--mode-line))))
     (setq-local mode-line-misc-info (remove entry mode-line-misc-info))
     (when google-colab-mode
-      (push (cons 'google-colab-mode google-colab-mode-map) minor-mode-overriding-map-alist)
+      (push (cons 'google-colab-mode
+                  (make-composed-keymap (list google-colab-mode-map google-colab-speed-key-map)))
+            minor-mode-overriding-map-alist)
       (push entry mode-line-misc-info)
       (if google-colab--mode-line-timer
           (google-colab--refresh-session-info (google-colab--session-name))
