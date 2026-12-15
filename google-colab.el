@@ -315,6 +315,37 @@ When FROM-QUEUE is non-nil, allow execution to advance its own queue."
     (google-colab--remove-cell-display start end)
     (kill-region start end)))
 
+(defun google-colab-split-cell ()
+  "Split the current Python cell at point and move into the new cell."
+  (interactive)
+  (barf-if-buffer-read-only)
+  (when (or (nth 3 (syntax-ppss))
+            (save-excursion
+              (beginning-of-line)
+              (looking-at google-colab--cell-marker)))
+    (user-error "Place point outside strings and cell markers to split a Colab cell"))
+  (pcase-let* ((`(,start . ,end) (google-colab--cell-bounds))
+               (limit (copy-marker end t))
+               (process (google-colab--execution))
+               (location (and process (process-get process 'google-colab-location))))
+    (unwind-protect
+        (progn
+          (atomic-change-group
+            (when (and (eolp) (not (eobp)))
+              (forward-char))
+            (unless (bolp)
+              (insert "\n"))
+            (insert "# %%\n")
+            (when (looking-at google-colab--cell-marker)
+              (save-excursion (insert "\n"))))
+          (when (and location (eq (marker-buffer location) (current-buffer))
+                     (< start location) (<= location limit))
+            (set-marker location nil))
+          (google-colab--clear-cell-output start limit)
+          (remove-overlays start limit 'google-colab-cell-status t)
+          (deactivate-mark))
+      (set-marker limit nil))))
+
 (defun google-colab-clear-output ()
   "Clear inline Colab results from the current buffer."
   (interactive)

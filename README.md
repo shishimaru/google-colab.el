@@ -108,6 +108,7 @@ The mode ships with an empty keymap. Bind the commands you use in your Emacs ini
   (keymap-set google-colab-mode-map "C-M-i" #'google-colab-interrupt)
   (keymap-set google-colab-mode-map "C-M-<down>" #'google-colab-move-cell-next)
   (keymap-set google-colab-mode-map "C-M-<up>" #'google-colab-move-cell-previous)
+  (keymap-set google-colab-mode-map "C-M--" #'google-colab-split-cell)
   (keymap-set google-colab-mode-map "C-<return>" #'google-colab-run-cell)
   (keymap-set google-colab-mode-map "C-c C-c" #'google-colab-run-cell)
   (keymap-set google-colab-mode-map "M-<return>" #'google-colab-run-cell-and-insert)
@@ -150,6 +151,7 @@ Run these commands with `M-x` or bind them in `google-colab-mode-map`.
 | `google-colab-move-cell-next` | Move the current or selected marked cells below the next cell. |
 | `google-colab-move-cell-previous` | Move the current or selected marked cells above the previous cell. |
 | `google-colab-delete-cell` | Delete the current cell and save its source text in the kill ring. |
+| `google-colab-split-cell` | Insert a cell separator at point and move into the new cell. |
 | `google-colab-clear-cell-output` | Clear the inline result of the current cell. |
 | `google-colab-clear-output` | Clear all inline results in the current buffer. |
 
