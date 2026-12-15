@@ -189,6 +189,7 @@ Place point on the first `#` of a `# %%` marker to use these keys.
 | `u` | From a code cell, go to its enclosing section. From a section, go to its parent. |
 | `N` / `P` | Move the current cell down or up. A folded section moves as a unit among its siblings. |
 | `D` | Delete the current cell or folded section and save its source in the kill ring. |
+| `r` | Run the current cell and move to the next marker. From a section heading, move to the next marker without running the heading. |
 | `i` | Interrupt the current execution. |
 | `q` | Clear the current cell's inline output. |
 | Tab | At a section marker, fold or unfold that section. |

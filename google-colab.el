@@ -1867,6 +1867,7 @@ Return `ignore' in a code cell, and nil when no binding applies."
                        ("f" . google-colab-next-sibling-section)
                        ("b" . google-colab-previous-sibling-section)
                        ("u" . google-colab-up-section)
+                       ("r" . google-colab-run-cell-and-next)
                        ("i" . google-colab-interrupt)
                        ("q" . google-colab-clear-cell-output)
                        ("N" . google-colab--speed-move-cell-next)
