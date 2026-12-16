@@ -879,17 +879,31 @@ With a numeric prefix argument, use LEVEL as the heading depth."
               (move-overlay overlay (point) (line-end-position))
             (delete-overlay overlay)))))))
 
-(defun google-colab--cell-status-overlay (start)
-  "Return the display overlay for the cell header at START."
+(defun google-colab--cell-status-overlay (start session)
+  "Return the display overlay for the cell header at START, owned by SESSION."
   (save-excursion
     (goto-char start)
     (when (looking-at google-colab--cell-marker)
-      (or (seq-find (lambda (overlay) (overlay-get overlay 'google-colab-cell-status)) (overlays-at start))
-          (let ((overlay (make-overlay start (line-end-position) nil t nil)))
-            (overlay-put overlay 'google-colab-cell-status t)
-            (overlay-put overlay 'evaporate t)
-            (overlay-put overlay 'insert-behind-hooks '(google-colab--align-cell-status))
-            overlay)))))
+      (let ((overlay (or (seq-find (lambda (item) (overlay-get item 'google-colab-cell-status)) (overlays-at start))
+                         (make-overlay start (line-end-position) nil t nil))))
+        (overlay-put overlay 'google-colab-cell-status t)
+        (overlay-put overlay 'google-colab-cell-session session)
+        (overlay-put overlay 'evaporate t)
+        (overlay-put overlay 'insert-behind-hooks '(google-colab--align-cell-status))
+        overlay))))
+
+(defun google-colab--clear-session-cell-status (session)
+  "Remove cell status badges and the last cell marker for SESSION."
+  (remhash session google-colab--last-cells)
+  (dolist (buffer (buffer-list))
+    (with-current-buffer buffer
+      (save-restriction
+        (widen)
+        (dolist (overlay (overlays-in (point-min) (point-max)))
+          (when (and (overlay-get overlay 'google-colab-cell-status)
+                     (equal session (or (overlay-get overlay 'google-colab-cell-session)
+                                        (google-colab--session-name))))
+            (delete-overlay overlay)))))))
 
 (defun google-colab--cell-status-label (state)
   "Return the cell header label for execution STATE."
@@ -1381,7 +1395,8 @@ AVAILABLE is non-nil when the CLI status command succeeded."
           (unless (member shape '("Standard" "STANDARD" "-" "N/A"))
             (setq machine (concat machine " " shape)))))
       (list "Connected" machine state)))
-   ((and available (string-match-p "not found\\|No active sessions" output)) '("Offline" nil nil))
+   ((string-match-p "^\\[colab\\] \\(?:Session '[^'\n]+' not found\\|No active sessions\\)\\.$" output)
+    '("Offline" nil nil))
    (t '("Unavailable" nil nil))))
 
 (defun google-colab--refresh-session-info (session)
@@ -1394,7 +1409,10 @@ AVAILABLE is non-nil when the CLI status command succeeded."
          (unless (process-live-p (get-process command))
            (let ((info (google-colab--read-session-info available output)))
              (when (equal (car info) "Offline")
-               (remhash session google-colab--auth-results))
+               (remhash session google-colab--auth-results)
+               (when (or (gethash session google-colab--last-cells)
+                         (not (equal (car (gethash session google-colab--session-info)) "Offline")))
+                 (google-colab--clear-session-cell-status session)))
              (puthash session info google-colab--session-info))))))))
 
 (defun google-colab--refresh-mode-line ()
@@ -1518,7 +1536,8 @@ Call FINISH with the exit status and output."
                                  :sentinel (lambda (process _event)
                                              (when (memq (process-status process) '(exit signal))
                                                (when (and (equal command "stop") (zerop (process-exit-status process)))
-                                                 (remhash session google-colab--auth-results))
+                                                 (remhash session google-colab--auth-results)
+                                                 (google-colab--clear-session-cell-status session))
                                                (when (and (member command '("new" "stop" "restart-kernel"))
                                                           (zerop (process-exit-status process)))
                                                  (remhash session google-colab--local-package-setups))
@@ -1621,7 +1640,7 @@ When CELL is non-nil, clear previous output and show a cell status icon."
     (if cell
         (progn
           (google-colab--clear-cell-output start end)
-          (setq indicator (google-colab--cell-status-overlay start))
+          (setq indicator (google-colab--cell-status-overlay start session))
           (google-colab--set-cell-status indicator 'running))
       (google-colab--clear-result-at end))
     (process-send-string process code)
@@ -1828,7 +1847,7 @@ PACKAGES-READY is the source directory and package list just sent to the kernel.
         (user-error "A Colab interrupt is already pending")))
     (dolist (entry entries)
       (when (nth 3 entry)
-        (let ((overlay (google-colab--cell-status-overlay (nth 1 entry))))
+        (let ((overlay (google-colab--cell-status-overlay (nth 1 entry) session)))
           (setf (nth 4 entry) overlay)
           (google-colab--change-cell-queued overlay 1))))
     (let ((queue (if idle entries (nconc pending entries))))
@@ -2116,7 +2135,8 @@ If the CLI requests initial authentication, sign in from a terminal."
   (google-colab--session-command "restart-kernel" "Restarting Colab kernel…" "Colab kernel restarted"))
 
 (defun google-colab-shutdown-session ()
-  "Cancel running and queued cells, then stop and release the Colab runtime."
+  "Cancel running and queued cells, then stop and release the Colab runtime.
+Clear the session's cell status badges after a successful shutdown."
   (interactive)
   (google-colab--session-command "stop" "Stopping Colab session…" "Colab session stopped"))
 
