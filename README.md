@@ -270,6 +270,7 @@ Run these commands with `M-x` or bind them in `google-colab-mode-map`.
 | `google-colab-restart-session` | Restart the Python kernel and clear its in-memory state while keeping the runtime and its files. |
 | `google-colab-shutdown-session` | Cancel running and queued cells, then stop the session and release its runtime. |
 | `google-colab-session-status` | Show the current session’s status and hardware in the echo area. |
+| `google-colab-list-sessions` | Run `colab sessions` and show active sessions in a read-only buffer. |
 | `google-colab-show-session-name` | Show the current buffer’s session name in the echo area. |
 | `google-colab-use-session` | Set a session name for the current buffer. Press Enter with the input empty to restore the file-specific default. |
 | `google-colab-drivemount` | Mount Google Drive at `/content/drive` in the current runtime. Follow the prompts in the Emacs terminal. |
@@ -317,6 +318,7 @@ relative to the notebook's `.py` file.
 
 Each file gets its own session name by default. Run
 `M-x google-colab-show-session-name` to see which session the current buffer uses.
+Run `M-x google-colab-list-sessions` to see all active sessions.
 Closing a Python buffer leaves its runtime allocated. Run
 `M-x google-colab-shutdown-session` to release it, or
 `M-x google-colab-restart-session` to restart the Python kernel.

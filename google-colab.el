@@ -2288,6 +2288,29 @@ Follow the authorization prompts in the terminal that opens."
   (interactive)
   (google-colab--session-command "status" "Checking Colab session…" "Colab session status unavailable"))
 
+;;;###autoload
+(defun google-colab-list-sessions ()
+  "Run `colab sessions' and display active sessions in a read-only buffer."
+  (interactive)
+  (unless (executable-find "colab")
+    (user-error "Colab is not available in exec-path"))
+  (message "Checking Colab sessions…")
+  (google-colab--query
+   "google-colab-list-sessions" '("sessions")
+   (lambda (available output)
+     (let ((buffer (get-buffer-create "*Colab Sessions*"))
+           (output (string-trim output)))
+       (with-current-buffer buffer
+         (let ((inhibit-read-only t))
+           (erase-buffer)
+           (unless available (insert "Could not list Colab sessions.\n"))
+           (unless (string-empty-p output) (insert output "\n"))
+           (when (and available (string-empty-p output))
+             (insert "No active Colab sessions.\n"))
+           (goto-char (point-min)))
+         (special-mode))
+       (display-buffer buffer)))))
+
 (defun google-colab-show-session-name ()
   "Show this buffer's Colab session name in the echo area."
   (interactive)
