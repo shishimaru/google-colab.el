@@ -63,14 +63,29 @@ plt.show()
 ```
 
 Run the second cell before the third so that `sales` is defined in the runtime.
-The cell marker shows `…` while queued or running, `✓` on success, `✗` on
-failure, and `■` after an interrupt. Hover over `…` to see if the cell is
-queued or running. The mode line shows the compute unit balance and hourly usage
+
+### Cell status
+
+Cell status indicators appear in the left fringe by default. They show `…`
+while queued or running, `✓` on success, `✗` on failure, and `■` after an
+interrupt. Hover over `…` to see if the cell is queued or running.
+Set `google-colab-cell-status-in-fringe` to `nil` to show the indicators
+beside the cell separator. Windows without a usable fringe show them inline.
+
+While a cell is running, you can submit more cells or selections with the usual
+run commands. Each session runs its queue in submission order. An execution
+error, an interrupt, or a change to queued code stops the remaining runs for
+that session.
+
+### Mode-line status
+
+The mode line shows the compute unit balance and hourly usage
 rate when available, for example `Colab:✓/T4/CU12(1.8/hr)`. The Colab label and
-runtime icon use the theme's success color when online. The icon shows `✓` while idle,
-`…` while a cell is running, and a muted `○` when offline. Hover over the mode
-line for the full status names, session name, and usage rate when available.
-Click the icon to jump to the last cell or selection started in that session.
+runtime icon use the theme's success color when online. The icon shows `✓` while
+idle, `…` while a cell is running, and a muted `○` when offline. Hover over the
+mode line for the full status names, session name, queue length, and usage rate
+when available. Click the icon to jump to the last cell or selection started
+in that session.
 
 Use `M-x customize-option RET google-colab-mode-line-status-symbols RET` to
 change individual icons. Each override can be a character or a string.
@@ -82,10 +97,9 @@ Unspecified statuses use their defaults.
         ("Running" . "Run")))
 ```
 
-While a cell is running, you can submit more cells or selections with the usual
-run commands. Each session runs its queue in submission order. Hover over the
-mode line to see how many runs are waiting. An execution error, an interrupt,
-or a change to queued code stops the remaining runs for that session.
+![Colab session status in the Emacs mode line](demo/modeline.png)
+
+### Inline results
 
 The mouse wheel scrolls the Python buffer even when the pointer is over a
 result. Hold Shift while scrolling to move through a long result in place.
@@ -94,8 +108,6 @@ columns.
 Over a large plot, hold Shift while scrolling to see more of the plot vertically.
 Scroll sideways to see more of a wide plot.
 Drag across text in an inline result and press `M-w` to copy the selection.
-
-![Colab session status in the Emacs mode line](demo/modeline.png)
 
 ## Sections
 
@@ -169,22 +181,22 @@ selects the section containing point by default. It uses
 built-in Emacs completion by default. If you have Helm installed, set
 `google-colab-section-picker` to `helm` to open a Helm results window.
 
-Use `M-x google-colab-toggle-section` to fold or unfold the section at point.
-`M-x google-colab-toggle-all-sections` folds all sections or unfolds them if
-all sections are already folded.
-Batch run commands skip heading cells.
+Use `M-x google-colab-toggle-section` to fold or unfold the current section,
+or `M-x google-colab-toggle-all-sections` to toggle folding across the file.
+You can run a folded section from its heading and expand it to see cell outputs.
 
 ## Keyboard shortcuts
 
 Org-style speed keys are enabled by default. To disable them, set
 `google-colab-use-speed-keys` to `nil`.
 
-Place point on the first `#` of a `# %%` marker to use these keys.
+Place point on the first `#` of a `# %%` marker to use these keys. The Tab
+shortcuts also work on the section title or fold ellipsis.
 
 | Key | Action |
 | --- | --- |
 | `n` / `p` | Go to the next or previous visible cell. |
-| `f` | Go to the next section at the current section's level under the same parent. Before the first section, jump to it. |
+| `f` | From a code cell, go to the next named code cell before the next heading, if any. Otherwise go to the next sibling section. |
 | `b` | From a code cell, go to its enclosing section. From a section, go to its previous sibling. |
 | `u` | From a code cell, go to its enclosing section. From a section, go to its parent. |
 | `N` / `P` | Move the current cell down or up. A folded section moves as a unit among its siblings. |
@@ -192,10 +204,13 @@ Place point on the first `#` of a `# %%` marker to use these keys.
 | `r` | Run the current cell and move to the next marker. From a section heading, move to the next marker without running the heading. |
 | `i` | Interrupt the current execution. |
 | `q` | Clear the current cell's inline output. |
-| Tab | At a section marker, fold or unfold that section. |
-| Shift+Tab | At a section marker, fold all sections, or unfold them if all are folded. |
+| Tab | Cycle a section through folded, separators and titles only, and fully open. From a code cell marker, toggle its body and output. |
+| Shift+Tab | From a code cell marker or section heading, fold all sections, or unfold them if all are folded. |
 
-Tab and Shift+Tab are disabled in executable cells while speed keys are on.
+The section preview shows a vertical guide beside its child cells, with an
+additional guide for each nested subgroup. The default color is `gray30`.
+Change it with `M-x customize-face RET google-colab-preview-guide-face RET`.
+Inside a code cell, Tab folds or unfolds only from the `# %%` marker line.
 
 Bindings you add to `google-colab-mode-map` take precedence over speed keys.
 
@@ -221,6 +236,10 @@ Bindings you add to `google-colab-mode-map` take precedence over speed keys.
 
 Use `M-x customize-group RET google-colab RET` to customize the mode, including
 the `google-colab-cell-separator-face` and `google-colab-output-face` faces.
+Separator backgrounds are brighter blue while running, green for success, and
+red for failure. Interrupted cells use the default separator background.
+Customize the corresponding faces in the `google-colab` group to change these
+colors.
 
 ## Commands
 
@@ -230,14 +249,14 @@ Run these commands with `M-x` or bind them in `google-colab-mode-map`.
 
 | Command | Action |
 | --- | --- |
-| `google-colab-run-cell` | Run the current cell. |
+| `google-colab-run-cell` | Run the current code or text cell, or all code cells in the focused folded section. |
 | `google-colab-run-selection` | Run the active region. |
 | `google-colab-send-cell` | Run the active region if one is selected, or run the current cell. |
 | `google-colab-run-cell-and-next` | Run the current cell and move point to the next cell if there is one. |
 | `google-colab-run-cell-and-insert` | Run the current cell, insert a blank cell below it, and move point into the new cell. |
-| `google-colab-run-cells-before` | Run all nonempty cells above the current cell in order. |
-| `google-colab-run-cells-below` | Run the current cell and all nonempty cells below it in order. |
-| `google-colab-run-all-cells` | Run all nonempty cells in the accessible part of the buffer in order. |
+| `google-colab-run-cells-before` | Run code cells and text-only sections above the current cell in order. |
+| `google-colab-run-cells-below` | Run code cells and text-only sections from the current cell onward. |
+| `google-colab-run-all-cells` | Run all nonempty code cells and text-only sections in the accessible part of the buffer in order. |
 | `google-colab-interrupt` | Interrupt the running cell and stop any queued cells. During Google Cloud sign-in, cancel the pending sign-in instead. |
 
 ### Navigation, editing, and output
@@ -248,7 +267,7 @@ Run these commands with `M-x` or bind them in `google-colab-mode-map`.
 | `google-colab-previous-cell` | Move point to the start of the previous cell. |
 | `google-colab-imenu-section` | Jump to a section heading or named code cell. |
 | `google-colab-up-section` | Jump to the enclosing section from a code cell, or to the parent from a section heading. |
-| `google-colab-next-sibling-section` | Jump to the next sibling of the section containing point. |
+| `google-colab-next-sibling-section` | Jump to the next named code cell before the next heading, or to the next sibling section. |
 | `google-colab-previous-sibling-section` | Jump to the enclosing section from a code cell, or to the previous sibling from a section heading. |
 | `google-colab-toggle-section` | Fold or unfold the section at point, including its subsections. |
 | `google-colab-toggle-all-sections` | Fold all sections or unfold them if all are folded. |
@@ -267,7 +286,7 @@ Run these commands with `M-x` or bind them in `google-colab-mode-map`.
 | --- | --- |
 | `google-colab-mode` | Toggle Colab keybindings, cell marker highlighting, and mode-line status in the current buffer. |
 | `google-colab-start-session` | Start a CPU session. With `C-u`, prompt for a GPU model. |
-| `google-colab-restart-session` | Restart the Python kernel and clear its in-memory state while keeping the runtime and its files. |
+| `google-colab-restart-session` | Restart the Python kernel and reset cell status badges while keeping the runtime and its files. |
 | `google-colab-shutdown-session` | Cancel running and queued cells, then stop the session and release its runtime. |
 | `google-colab-session-status` | Show the current session’s status and hardware in the echo area. |
 | `google-colab-list-sessions` | Run `colab sessions` and show active sessions in a read-only buffer. |
