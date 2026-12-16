@@ -268,7 +268,7 @@ Run these commands with `M-x` or bind them in `google-colab-mode-map`.
 | `google-colab-mode` | Toggle Colab keybindings, cell marker highlighting, and mode-line status in the current buffer. |
 | `google-colab-start-session` | Start a CPU session. With `C-u`, prompt for a GPU model. |
 | `google-colab-restart-session` | Restart the Python kernel and clear its in-memory state while keeping the runtime and its files. |
-| `google-colab-shutdown-session` | Stop the session and release its runtime. |
+| `google-colab-shutdown-session` | Cancel running and queued cells, then stop the session and release its runtime. |
 | `google-colab-session-status` | Show the current session’s status and hardware in the echo area. |
 | `google-colab-show-session-name` | Show the current buffer’s session name in the echo area. |
 | `google-colab-use-session` | Set a session name for the current buffer. Press Enter with the input empty to restore the file-specific default. |
@@ -291,6 +291,27 @@ import matplotlib_fontja
 # %%time
 sum(range(100000))
 ```
+
+## Local Python packages
+
+If your notebook's `.py` file imports local python files like ./test/util.py,
+use a normal import in the cell. Automatic discovery uses local `python3` and
+requires no Emacs configuration.
+
+```python
+# %%
+from test.util import add
+
+add(1, 2)
+```
+
+Before the first cell that imports a local module or package, Emacs sends its
+`.py` source files to that Colab kernel using `colab exec -f`. After editing
+those files, **restart** the kernel to load a fresh copy.
+
+For dynamic imports or dependencies that the cell does not import directly,
+you can list additional paths in `google-colab-local-packages`. Paths are
+relative to the notebook's `.py` file.
 
 ## Sessions, Drive, and Google Cloud
 

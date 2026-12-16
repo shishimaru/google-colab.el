@@ -100,6 +100,12 @@
 Use `google-colab-use-session' to set an override for the current buffer."
   :type '(choice (const :tag "Separate session per file" nil) string))
 
+(defcustom google-colab-local-packages nil
+  "Additional local Python files or package directories to load in Colab.
+Paths are relative to the current Python file.  Ordinary imports are
+detected automatically.  For directories, send only Python source files."
+  :type '(repeat string))
+
 (defcustom google-colab-section-picker 'imenu
   "Interface used by `google-colab-imenu-section'.
 Use Helm when selected and installed.  Otherwise use built-in Imenu."
@@ -148,6 +154,8 @@ States without a displayable override use their default icons."
   "Markers for the last run started in each Colab session.")
 (defvar google-colab--queues (make-hash-table :test 'equal)
   "Pending runs by session.  A nil entry means the last run is still active.")
+(defvar google-colab--local-package-setups (make-hash-table :test 'equal)
+  "Successful local package setups by session.")
 (defvar google-colab--pending-interrupts (make-hash-table :test 'equal))
 (defvar google-colab--pending-auth (make-hash-table :test 'equal))
 (defvar google-colab--auth-results (make-hash-table :test 'equal))
@@ -184,13 +192,14 @@ States without a displayable override use their default icons."
   "Return the CLI process name for SESSION."
   (concat "google-colab:" session))
 
-(defun google-colab--ensure-idle (session &optional from-queue)
+(defun google-colab--ensure-idle (session &optional command)
   "Signal a user error if SESSION is busy.
-When FROM-QUEUE is non-nil, allow execution to advance its own queue."
+Allow an \"exec\" COMMAND to advance its own queue and a \"stop\" COMMAND
+to proceed while an interrupt request is pending."
   (when (or (process-live-p (get-process (google-colab--process-name session)))
-            (and (not from-queue) (not (eq (gethash session google-colab--queues 'idle) 'idle)))
+            (and (not (equal command "exec")) (not (eq (gethash session google-colab--queues 'idle) 'idle)))
             (gethash session google-colab--pending-auth)
-            (gethash session google-colab--pending-interrupts))
+            (and (not (equal command "stop")) (gethash session google-colab--pending-interrupts)))
     (user-error "A Colab command is already running in %s" session)))
 
 (defun google-colab--execution ()
@@ -1451,7 +1460,7 @@ AVAILABLE is non-nil when the CLI status command succeeded."
          (command (if auth-pending "auth"
                     (when (process-live-p process) (process-get process 'google-colab-command))))
          (running (pcase command
-                    ("exec" (if (gethash session google-colab--pending-interrupts) "Interrupting" "Running"))
+                    ("exec" (if (process-get process 'google-colab-cancelled) "Interrupting" "Running"))
                     ("new" "Starting")
                     ("stop" "Stopping")
                     ("restart-kernel" "Restarting")
@@ -1496,7 +1505,13 @@ Call FINISH with the exit status and output."
          (process-environment (if (equal command "exec")
                                   (cons "COLUMNS=1024" process-environment)
                                 process-environment)))
-    (google-colab--ensure-idle session (equal command "exec"))
+    (when (equal command "stop")
+      (let ((execution (get-process name)))
+        (when (and execution (equal (process-get execution 'google-colab-command) "exec"))
+          (process-put execution 'google-colab-cancelled 'shutdown)
+          (google-colab--discard-queue session)
+          (delete-process execution))))
+    (google-colab--ensure-idle session command)
     (let ((process (make-process :name name :connection-type 'pipe :noquery t
                                  :command (append (list "colab" command "-s" session) arguments)
                                  :filter #'google-colab--filter
@@ -1504,6 +1519,9 @@ Call FINISH with the exit status and output."
                                              (when (memq (process-status process) '(exit signal))
                                                (when (and (equal command "stop") (zerop (process-exit-status process)))
                                                  (remhash session google-colab--auth-results))
+                                               (when (and (member command '("new" "stop" "restart-kernel"))
+                                                          (zerop (process-exit-status process)))
+                                                 (remhash session google-colab--local-package-setups))
                                                (unwind-protect
                                                    (funcall finish (process-exit-status process)
                                                             (google-colab--output process))
@@ -1579,7 +1597,8 @@ When CELL is non-nil, clear previous output and show a cell status icon."
                        (progn
                          (google-colab--set-cell-status
                           indicator (cond (cancelled 'interrupted) (failed 'failed) (t 'success)))
-                         (cond (cancelled (message "Colab cell run ended after an interrupt request (%s)" session))
+                         (cond ((eq cancelled 'shutdown) (message "Colab cell cancelled for shutdown (%s)" session))
+                               (cancelled (message "Colab cell run ended after an interrupt request (%s)" session))
                                ((not (zerop status)) (message "Colab cell failed (exit %d, %s)" status session))
                                (failed (message "Colab cell failed (%s)" session))
                                (t (message "Colab cell finished (%s)" session)))
@@ -1627,13 +1646,145 @@ When RUNNING is non-nil, keep the active run registered until it finishes."
       (puthash session nil google-colab--queues)
     (remhash session google-colab--queues)))
 
-(defun google-colab--run-next (session)
-  "Start the oldest pending run for SESSION."
+(defun google-colab--local-import-packages (root source)
+  "Find local Python modules or packages under ROOT imported by SOURCE."
+  (when-let* (((string-match-p (rx symbol-start (or "import" "from") symbol-end) source))
+              (python (executable-find "python3")))
+    (with-temp-buffer
+      (insert source)
+      (let ((coding-system-for-read 'utf-8-unix)
+            (coding-system-for-write 'utf-8-unix))
+        (when (eq 0 (call-process-region
+                     (point-min) (point-max) python t '(t nil) nil "-I" "-S" "-X" "utf8" "-c"
+                     (concat "import ast, sys\n"
+                             "try:\n"
+                             "    tree = ast.parse(sys.stdin.read())\n"
+                             "except SyntaxError:\n"
+                             "    sys.exit()\n"
+                             "for node in ast.walk(tree):\n"
+                             "    if isinstance(node, ast.Import):\n"
+                             "        for alias in node.names:\n"
+                             "            print(alias.name)\n"
+                             "    elif isinstance(node, ast.ImportFrom) and node.level == 0:\n"
+                             "        print(node.module)\n"
+                             "        for alias in node.names:\n"
+                             "            print(node.module + '.' + alias.name)\n")))
+          (let (packages)
+            (dolist (module (split-string (buffer-string) "\n" t))
+              (when (string-match-p (rx string-start (+ (any alnum "_"))
+                                        (* "." (+ (any alnum "_"))) string-end) module)
+                (let* ((name (car (split-string module "\\.")))
+                       (path (expand-file-name name root))
+                       (module-file (concat path ".py"))
+                       (nested (expand-file-name (subst-char-in-string ?. ?/ module) root)))
+                  (cond
+                   ((and (file-in-directory-p path root)
+                         (file-regular-p (expand-file-name "__init__.py" path)))
+                    (push name packages))
+                   ((and (file-in-directory-p module-file root) (file-regular-p module-file))
+                    (push (concat name ".py") packages))
+                   ((and (not (equal nested path))
+                         (file-in-directory-p nested root)
+                         (or (file-regular-p (concat nested ".py"))
+                             (file-directory-p nested)))
+                    (push name packages))))))
+            (delete-dups (nreverse packages))))))))
+
+(defun google-colab--local-package-files (root packages)
+  "Resolve PACKAGES under ROOT and return their Python source files."
+  (let (files)
+    (dolist (package packages)
+      (let ((path (expand-file-name package root)))
+        (unless (and (not (file-name-absolute-p package)) (file-in-directory-p path root)
+                     (not (file-equal-p path root)))
+          (user-error "Colab package must be a path within the Python file's directory: %s" package))
+        (let ((sources (cond ((file-directory-p path)
+                              (directory-files-recursively path "\\.py\\'"))
+                             ((and (file-regular-p path) (string-suffix-p ".py" path))
+                              (list path)))))
+          (unless sources (user-error "No Python files found in Colab package %s" package))
+          (dolist (file sources)
+            (unless (and (file-regular-p file) (file-in-directory-p file root))
+              (user-error "Colab package source is outside the Python file's directory: %s" file))
+            (push file files)))))
+    (delete-dups (nreverse files))))
+
+(defun google-colab--write-package-setup (script root files)
+  "Write SCRIPT to make FILES relative to ROOT importable in Colab."
+  (let ((coding-system-for-write 'utf-8-unix))
+    (with-temp-file script
+      (insert "def _emacs_colab_setup():\n"
+              "    import base64, importlib, sys, tempfile\n"
+              "    from pathlib import Path\n"
+              "    root = Path(tempfile.mkdtemp(prefix='emacs-colab-'))\n"
+              "    for name, data in [\n")
+      (dolist (file files)
+        (insert (format "        (%s, %s),\n"
+                        (json-serialize (file-relative-name file root))
+                        (json-serialize (with-temp-buffer
+                                          (set-buffer-multibyte nil)
+                                          (insert-file-contents-literally file)
+                                          (base64-encode-string (buffer-string) t))))))
+      (insert "    ]:\n"
+              "        path = root / name\n"
+              "        path.parent.mkdir(parents=True, exist_ok=True)\n"
+              "        path.write_bytes(base64.b64decode(data))\n"
+              "    sys.path.insert(0, str(root))\n"
+              "    importlib.invalidate_caches()\n"
+              "_emacs_colab_setup()\n"
+              "del _emacs_colab_setup\n"
+              "print('Emacs Colab package setup complete')\n"))))
+
+(defun google-colab--prepare-local-packages (session root packages)
+  "Send PACKAGES from ROOT to SESSION if needed and return the setup process."
+  (when packages
+    (unless root
+      (user-error "Local packages require a local Python file"))
+    (let* ((kernel (ignore-errors (car (google-colab--kernel-connection session))))
+           (setup (gethash session google-colab--local-package-setups))
+           (ready (when (and kernel (equal (list kernel root) (seq-take setup 2))) (nth 2 setup)))
+           (missing (seq-remove (lambda (package) (member package ready)) packages)))
+      (when missing
+        (let* ((files (google-colab--local-package-files root missing))
+               (script (make-temp-file (expand-file-name "emacs-colab-packages-"
+                                                         (or (getenv "XDG_RUNTIME_DIR") temporary-file-directory))
+                                       nil ".py"))
+               process)
+          (unwind-protect
+              (progn
+                (google-colab--write-package-setup script root files)
+                (setq process
+                      (google-colab--run
+                       "exec" (list "-f" script) "Loading local packages on Colab…"
+                       (lambda (status output)
+                         (unwind-protect
+                             (cond
+                              ((process-get process 'google-colab-cancelled)
+                               (google-colab--discard-queue session))
+                              ((and (zerop status)
+                                    (not (google-colab--execution-error-p output))
+                                    (string-match-p "^Emacs Colab package setup complete[ \t]*$" output))
+                               (let ((kernel (ignore-errors (car (google-colab--kernel-connection session)))))
+                                 (when kernel
+                                   (puthash session (list kernel root (append ready missing))
+                                            google-colab--local-package-setups)))
+                               (condition-case err
+                                   (google-colab--run-next session (cons root packages))
+                                 ((error quit) (message "Colab queue stopped: %s" (error-message-string err)))))
+                              (t
+                               (google-colab--discard-queue session)
+                               (message "Colab local package setup failed: %s" (string-trim output))))
+                           (delete-file script)))))
+                (process-send-eof process)
+                process)
+            (unless process (delete-file script))))))))
+
+(defun google-colab--run-next (session &optional packages-ready)
+  "Start the oldest pending run for SESSION.
+PACKAGES-READY is the source directory and package list just sent to the kernel."
   (let ((pending (gethash session google-colab--queues)))
     (if (null pending)
         (remhash session google-colab--queues)
-      (puthash session (cdr pending) google-colab--queues)
-      (google-colab--change-cell-queued (nth 4 (car pending)) -1)
       (condition-case err
           (pcase-let ((`(,code ,start ,end ,cell ,_) (car pending)))
             (unless (marker-buffer start)
@@ -1647,7 +1798,19 @@ When RUNNING is non-nil, keep the active run registered until it finishes."
                     (unless (and (or (not cell) (= start (car bounds)))
                                  (equal (string-trim-right code) (string-trim-right current)))
                       (user-error "The queued Colab code changed"))
-                    (google-colab--send-code code start (if cell (cdr bounds) end) cell))))))
+                    (let* ((stop (if cell (cdr bounds) end))
+                           (root (when (and buffer-file-name (not (file-remote-p buffer-file-name)))
+                                   (file-name-directory buffer-file-name)))
+                           (packages (delete-dups
+                                      (append (when root
+                                                (google-colab--local-import-packages
+                                                 root (buffer-substring-no-properties start stop)))
+                                              (copy-sequence google-colab-local-packages)))))
+                      (when (or (equal packages-ready (cons root packages))
+                                (not (google-colab--prepare-local-packages session root packages)))
+                        (puthash session (cdr pending) google-colab--queues)
+                        (google-colab--change-cell-queued (nth 4 (car pending)) -1)
+                        (google-colab--send-code code start stop cell))))))))
         ((error quit)
          (google-colab--discard-queue session)
          (signal (car err) (cdr err)))))))
@@ -1803,21 +1966,32 @@ When interrupting a cell, stop any queued cells."
         (funcall cancel-auth)
       (unless (and (process-live-p execution) (equal (process-get execution 'google-colab-command) "exec"))
         (user-error "No Colab cell is running in %s" session))
-      (when (gethash session google-colab--pending-interrupts)
+      (when (or (gethash session google-colab--pending-interrupts)
+                (eq (process-get execution 'google-colab-cancelled) 'interrupt))
         (user-error "A Colab interrupt is already pending"))
       (pcase-let ((`(,endpoint ,token) (google-colab--kernel-connection session)))
         (puthash session t google-colab--pending-interrupts)
         (google-colab--discard-queue session t)
-        (process-put execution 'google-colab-cancelled t)
+        (process-put execution 'google-colab-cancelled 'interrupt)
         (force-mode-line-update t)
         (message "Interrupting Colab cell…")
         (google-colab--request-interrupt
          endpoint token
          (lambda (status)
            (remhash session google-colab--pending-interrupts)
-           (cond ((and (integerp status) (<= 200 status 299)) (message "Colab interrupt sent"))
-                 ((integerp status) (message "Colab interrupt failed (HTTP %d)" status))
-                 (t (message "Colab interrupt failed: %s" status)))
+           (if (and (integerp status) (<= 200 status 299))
+               (when (process-live-p execution)
+                 (message "Colab acknowledged the interrupt. Waiting for the CLI to exit…")
+                 (run-at-time
+                  3 nil
+                  (lambda ()
+                    (when (process-live-p execution)
+                      (delete-process execution)))))
+             (when (eq (process-get execution 'google-colab-cancelled) 'interrupt)
+               (process-put execution 'google-colab-cancelled nil))
+             (if (integerp status)
+                 (message "Colab interrupt failed (HTTP %d)" status)
+               (message "Colab interrupt failed: %s" status)))
            (force-mode-line-update t)))))))
 
 (defvar-keymap google-colab-mode-map
@@ -1942,7 +2116,7 @@ If the CLI requests initial authentication, sign in from a terminal."
   (google-colab--session-command "restart-kernel" "Restarting Colab kernel…" "Colab kernel restarted"))
 
 (defun google-colab-shutdown-session ()
-  "Stop the Colab session and release its runtime."
+  "Cancel running and queued cells, then stop and release the Colab runtime."
   (interactive)
   (google-colab--session-command "stop" "Stopping Colab session…" "Colab session stopped"))
 
