@@ -99,6 +99,16 @@ Unspecified statuses use their defaults.
 
 ![Colab session status in the Emacs mode line](demo/modeline.png)
 
+### Desktop notifications
+
+Desktop notifications are enabled by default when a run finishes or fails
+while Emacs is unfocused or the pointer is outside Emacs. The default uses
+Dunst's `dunstify` if available and falls back to `notify-send`.
+
+Set `google-colab-notify-on-completion` to `nil` to turn notifications off.
+Customize `google-colab-notification-command` to use another command. For example,
+`'("notify-send" "-a" "Google Colab" "--")` uses the desktop's active notification daemon.
+
 ### Inline results
 
 Text output streams inline as Colab sends it while the cell runs. Tables and

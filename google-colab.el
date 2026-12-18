@@ -154,6 +154,19 @@ Set to nil to show indicators beside the cell separator.
 Use inline indicators when the left fringe is unavailable."
   :type 'boolean)
 
+(defcustom google-colab-notify-on-completion t
+  "Send a desktop notification when a session's cell queue finishes or fails.
+Notify when Emacs is unfocused or the pointer is outside Emacs."
+  :type 'boolean)
+
+(defcustom google-colab-notification-command nil
+  "Command and arguments for desktop notifications.
+Colab appends the notification title and body as two arguments.
+A nil value prefers Dunst's dunstify and falls back to notify-send."
+  :type '(choice (const :tag "Automatic (dunstify or notify-send)" nil)
+                 (cons :tag "Custom command" (string :tag "Executable")
+                       (repeat :tag "Arguments" string))))
+
 (defconst google-colab--status-bitmap-width 8)
 
 (when (fboundp 'define-fringe-bitmap)
@@ -1497,6 +1510,31 @@ Older Colab CLI versions can print these tracebacks and exit successfully."
                  "\\(?: +[^\n]*\n\\)*\\(?:SyntaxError\\|IndentationError\\|TabError\\):")
          output))))
 
+(defun google-colab--foreground-p ()
+  "Return non-nil when Emacs has focus and the pointer is over it."
+  (and (seq-some (lambda (frame) (eq (frame-focus-state frame) t)) (frame-list))
+       (pcase-let ((`(,frame ,x . ,y) (mouse-pixel-position)))
+         (and (frame-live-p frame)
+              (or (not (and (integerp x) (integerp y)))
+                  (and (eq (frame-visible-p frame) t)
+                       (<= 0 x) (< x (frame-pixel-width frame))
+                       (<= 0 y) (< y (frame-pixel-height frame))))))))
+
+(defun google-colab--notify-run-end (session failed)
+  "Send a desktop notification for SESSION, using FAILED to choose the title."
+  (when (and google-colab-notify-on-completion (not (google-colab--foreground-p)))
+    (let* ((command google-colab-notification-command)
+           (notify (if command
+                       (executable-find (car command))
+                     (or (executable-find "dunstify") (executable-find "notify-send")))))
+      (when notify
+        (ignore-errors
+          (make-process :name "google-colab-notification"
+                        :command (append (list notify)
+                                         (if command (cdr command) '("-a" "Google Colab" "--"))
+                                         (list (if failed "Colab run failed" "Colab run finished") session))
+                        :noquery t :sentinel #'ignore))))))
+
 (defun google-colab--send-code (code start end &optional cell section-run)
   "Run CODE from START and show its result at END, then advance the queue.
 When CELL is non-nil, clear previous output and show a cell status icon.
@@ -1532,6 +1570,9 @@ SECTION-RUN pairs the heading's status overlay with the last-cell flag."
                      (set-marker location nil)
                      (when (and section-run (or (cdr section-run) failed cancelled (not completed)))
                        (google-colab--set-section-running (car section-run) nil))
+                     (when (and completed (not cancelled)
+                                (or failed (not (gethash session google-colab--queues))))
+                       (google-colab--notify-run-end session failed))
                      (if (and completed (not failed) (not cancelled))
                          (condition-case err
                              (google-colab--run-next session)
@@ -1564,8 +1605,8 @@ When CELL is non-nil, START identifies a whole cell."
 
 (defun google-colab--reset-batch-display (pending &optional waiting)
   "Clear old cell statuses and outputs for the batch starting at PENDING.
-With WAITING, preserve active cells and keep the reset scheduled for startup."
-  (when-let ((count (nth 6 (car pending))))
+With WAITING, reset all newly queued entries and preserve active cells."
+  (when-let ((count (if waiting (length pending) (nth 6 (car pending)))))
     (unless waiting
       (setf (nth 6 (car pending)) nil))
     (dotimes (_ count)
