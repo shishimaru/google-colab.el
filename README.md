@@ -87,6 +87,9 @@ mode line for the full status names, session name, queue length, and usage rate
 when available. Click the icon to jump to the last cell or selection started
 in that session.
 
+Customize `google-colab-mode-line-connected-face` to change the connected color.
+The offline label uses the standard mode-line color.
+
 Use `M-x customize-option RET google-colab-mode-line-status-symbols RET` to
 change individual icons. Each override can be a character or a string.
 Unspecified statuses use their defaults.
@@ -206,6 +209,8 @@ Org-style speed keys are enabled by default. To disable them, set
 
 Place point on the first `#` of a `# %%` marker to use these keys. The Tab
 shortcuts also work on the section title or fold ellipsis.
+Press `?` on the marker to show the speed keys in the minibuffer. Customize
+`google-colab-speed-key-face` to change the key color.
 
 | Key | Action |
 | --- | --- |
@@ -214,12 +219,12 @@ shortcuts also work on the section title or fold ellipsis.
 | `b` | From a code cell, go to its enclosing section. From a section, go to its previous sibling. |
 | `u` | From a code cell, go to its enclosing section. From a section, go to its parent. |
 | `N` / `P` | Move the current cell down or up. A folded section moves as a unit among its siblings. |
-| `D` | Delete the current cell or folded section and save its source in the kill ring. |
+| `d` | Delete the current cell or folded section and save its source in the kill ring. |
 | `r` | Run the current cell and move to the next marker. From a section heading, move to the next marker without running the heading. |
 | `i` | Interrupt the current execution. |
 | `q` | Clear the current cell's inline output. |
 | Tab | Cycle a section through folded, separators and titles only, and fully open. From a code cell marker, toggle its body and output. |
-| Shift+Tab | From a code cell marker or section heading, fold all sections, or unfold them if all are folded. |
+| Shift+Tab | Cycle all sections through folded, titles and separators only, and fully open. |
 
 The section preview shows a vertical guide beside its child cells, with an
 additional guide for each nested subgroup. The default color is `gray30`.
@@ -284,7 +289,7 @@ Run these commands with `M-x` or bind them in `google-colab-mode-map`.
 | `google-colab-next-sibling-section` | Jump to the next named code cell before the next heading, or to the next sibling section. |
 | `google-colab-previous-sibling-section` | Jump to the enclosing section from a code cell, or to the previous sibling from a section heading. |
 | `google-colab-toggle-section` | Fold or unfold the section at point, including its subsections. |
-| `google-colab-toggle-all-sections` | Fold all sections or unfold them if all are folded. |
+| `google-colab-toggle-all-sections` | Cycle all sections through folded, titles and separators only, and fully open. |
 | `google-colab-move-cell-next` | Move the current or selected marked cells below the next cell. |
 | `google-colab-move-cell-previous` | Move the current or selected marked cells above the previous cell. |
 | `google-colab-delete-cell` | Delete the current cell and save its source text in the kill ring. |

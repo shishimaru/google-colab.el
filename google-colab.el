@@ -109,6 +109,16 @@
   "Face for the vertical guide beside cells in a section preview."
   :group 'google-colab)
 
+(defface google-colab-speed-key-face
+  '((t :inherit font-lock-keyword-face :weight bold))
+  "Face for key names in the Colab speed-key help."
+  :group 'google-colab)
+
+(defface google-colab-mode-line-connected-face
+  '((t :inherit success))
+  "Face for the connected Colab label and active runtime icon in the mode line."
+  :group 'google-colab)
+
 (defface google-colab-top-level-text-cell-face
   '((t :height (lambda (height) (+ height 100))))
   "Additional font size for top-level Colab section titles."
@@ -738,8 +748,9 @@ From a section heading, go to the previous sibling at the same level."
           (push guide guides))))
     (delq nil guides)))
 
-(defun google-colab--preview-section (start fold)
-  "Replace section FOLD at START with a view of separators and titles only."
+(defun google-colab--preview-section (start fold &optional keep-preview)
+  "Replace FOLD at START with a view of separators and titles only.
+With KEEP-PREVIEW, record the preview even if there are no bodies to hide."
   (save-excursion
     (let ((end (min (point-max) (1+ (overlay-end fold))))
           (children (save-excursion (goto-char start) (cdr (google-colab--cell-bounds))))
@@ -762,7 +773,7 @@ From a section heading, go to the previous sibling at the same level."
           (when-let ((body-fold (google-colab--fold-cell-body bounds heading)))
             (push body-fold folds))
           (goto-char (cdr bounds))))
-      (when folds
+      (when (or folds keep-preview)
         (goto-char start)
         (let ((preview (make-overlay start (line-end-position) nil t nil)))
           (overlay-put preview 'google-colab-preview-guides (google-colab--preview-guides children end (nreverse headings)))
@@ -796,24 +807,40 @@ From a section heading, go to the previous sibling at the same level."
           (goto-char (overlay-start new-fold)))))))
 
 (defun google-colab-toggle-all-sections ()
-  "Fold all Colab sections, or unfold them if all are already folded."
+  "Cycle all Colab sections through folded, titles only, and fully open."
   (interactive)
   (let ((sections (google-colab--sections))
-        folded)
+        roots)
     (unless sections (user-error "No Colab sections in this buffer"))
     (while sections
       (pcase-let ((`(,marker ,level ,_ ,start) (pop sections)))
         (while (and sections (> (nth 1 (car sections)) level))
           (pop sections))
-        (unless (google-colab--section-fold-at start)
-          (when-let ((fold (google-colab--fold-section start (car sections))))
-            (setq folded t)
-            (when (and (<= start (point)) (< (point) (overlay-end fold)))
-              (goto-char marker))))))
-    (unless folded
-      (dolist (overlay (overlays-in (point-min) (point-max)))
-        (when (eq (overlay-get overlay 'invisible) 'google-colab-section)
-          (google-colab--unfold-section overlay))))))
+        (let* ((next (car sections))
+               (end (if next (1- (car next)) (point-max))))
+          (when (< (google-colab--section-title-end marker start) end)
+            (push (list marker start next (google-colab--section-fold-at start)
+                        (google-colab--section-preview-at marker))
+                  roots)))))
+    (setq roots (nreverse roots))
+    (cond
+     ((seq-every-p (lambda (root) (nth 3 root)) roots)
+      (dolist (root roots)
+        (google-colab--preview-section (car root) (nth 3 root) t)))
+     ((seq-every-p (lambda (root) (nth 4 root)) roots)
+      (dolist (overlay (overlays-in (caar roots) (point-max)))
+        (cond
+         ((overlay-get overlay 'google-colab-preview-folds)
+          (google-colab--discard-section-preview overlay))
+         ((memq (overlay-get overlay 'invisible) '(google-colab-section google-colab-code-cell))
+          (google-colab--unfold-section overlay)))))
+     (t
+      (dolist (root roots)
+        (pcase-let ((`(,marker ,start ,next ,fold ,_) root))
+          (unless fold
+            (when-let ((new-fold (google-colab--fold-section start next)))
+              (when (and (<= (overlay-start new-fold) (point)) (< (point) (overlay-end new-fold)))
+                (goto-char marker))))))))))
 
 (defun google-colab-next-cell ()
   "Move to the next Python cell marker outside folded Colab sections."
@@ -1401,7 +1428,9 @@ AVAILABLE is non-nil when the CLI status command succeeded."
                     ("drivemount" "Mounting Drive")
                     (_ (nth 2 info))))
          (runtime-icon (propertize (google-colab--status-symbol (or running connection)) 'face
-                                   (if (or online (equal running "Running")) 'success 'shadow))))
+                                   (if (or online (equal running "Running"))
+                                       'google-colab-mode-line-connected-face
+                                     'shadow))))
     (when can-jump
       (add-text-properties 0 (length runtime-icon)
                            (list 'local-map google-colab--runtime-icon-map 'mouse-face 'mode-line-highlight)
@@ -1410,7 +1439,8 @@ AVAILABLE is non-nil when the CLI status command succeeded."
      (replace-regexp-in-string
       "%" "%%"
       (format " %s:%s/%s/CU%s%s "
-              (if online (propertize "Colab" 'face 'success) "Colab") runtime-icon
+              (if online (propertize "Colab" 'face 'google-colab-mode-line-connected-face) "Colab")
+              runtime-icon
               (or (nth 1 info) "—") (or google-colab--compute-units "?")
               (if google-colab--compute-unit-rate (format "(%s/hr)" google-colab--compute-unit-rate) ""))
       t t)
@@ -2124,6 +2154,22 @@ Return `ignore' in a code cell body, and nil when no binding applies."
   (interactive)
   (google-colab-move-cell-previous t))
 
+(defun google-colab-speed-key-help ()
+  "Show the Colab speed keys in the echo area."
+  (interactive)
+  (cl-labels ((item (key action)
+                (concat (propertize key 'face 'google-colab-speed-key-face) " " action)))
+    (let ((rows '(("n/p" "next/previous cell" "f/b" "next/previous section")
+                  ("u" "parent section" "N/P" "move cell down/up")
+                  ("r" "run and select next cell" "i" "interrupt")
+                  ("q" "clear output" "d" "delete")
+                  ("Tab" "cycle fold" "Shift+Tab" "cycle all folds"))))
+      (message "%s\n%s\n%s" "Colab speed keys"
+               (mapconcat (pcase-lambda (`(,left ,action ,right ,other-action))
+                            (format "%-28s%s" (item left action) (item right other-action)))
+                          rows "\n")
+               (item "?" "show this help")))))
+
 (defvar google-colab-speed-key-map
   (let ((map (make-sparse-keymap)))
     (dolist (binding '(("n" . google-colab-next-cell)
@@ -2136,7 +2182,8 @@ Return `ignore' in a code cell body, and nil when no binding applies."
                        ("q" . google-colab-clear-cell-output)
                        ("N" . google-colab--speed-move-cell-next)
                        ("P" . google-colab--speed-move-cell-previous)
-                       ("d" . google-colab--speed-delete-cell)))
+                       ("d" . google-colab--speed-delete-cell)
+                       ("?" . google-colab-speed-key-help)))
       (keymap-set map (car binding)
                   (list 'menu-item "" (cdr binding) :filter #'google-colab--speed-cell-key)))
     (dolist (key '("TAB" "<tab>"))
