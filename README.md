@@ -225,6 +225,7 @@ Press `?` on the marker to show the speed keys in the minibuffer. Customize
 | `q` | Clear the current cell's inline output. |
 | Tab | Cycle a section through folded, separators and titles only, and fully open. From a code cell marker, toggle its body and output. |
 | Shift+Tab | Cycle all sections through folded, titles and separators only, and fully open. |
+| Shift+Left / Shift+Right | Promote or demote a section heading. Collapsed sections shift with their descendants. |
 
 Sections show nesting guides in the titles-only and fully expanded views.
 Guide indentation follows the number of hashes in each heading. The default
@@ -291,6 +292,8 @@ Run these commands with `M-x` or bind them in `google-colab-mode-map`.
 | `google-colab-previous-sibling-section` | Jump to the enclosing section from a code cell, or to the previous sibling from a section heading. |
 | `google-colab-toggle-section` | Fold or unfold the section at point, including its subsections. |
 | `google-colab-toggle-all-sections` | Cycle all sections through folded, titles and separators only, and fully open. |
+| `google-colab-promote-section` | Decrease the section level. |
+| `google-colab-demote-section` | Increase the section level. |
 | `google-colab-move-cell-next` | Move cells down, or move a folded or previewed section after its next sibling. |
 | `google-colab-move-cell-previous` | Move cells up, or move a folded or previewed section before its previous sibling. |
 | `google-colab-delete-cell` | Delete the current cell or the whole folded or previewed section and save its source in the kill ring. |

@@ -65,9 +65,7 @@
                (expand-file-name "google-colab-output" (file-name-directory source))))))
 
 (defface google-colab-cell-separator-face
-  '((((class color) (background dark)) :background "#203b65" :foreground "gainsboro" :extend t)
-    (((class color) (background light)) :background "gray90" :extend t)
-    (t :weight bold :extend t))
+  '((t :extend t :inherit (font-lock-keyword-face google-colab-text-cell-face)))
   "Face for the # %% line that begins a Colab cell."
   :group 'google-colab)
 
@@ -238,6 +236,7 @@ States without a displayable override use their default icons."
 (defvar-local google-colab--automatic-session nil)
 (defvar-local google-colab--section-levels-before-change nil)
 (defvar-local google-colab--section-guides nil)
+(defvar google-colab--changing-section-levels nil)
 
 (defconst google-colab--cell-marker "^#[ \t]*%%\\(?:[ \t]\\|$\\)")
 (defconst google-colab--section-heading-regexp "\\(#+\\)[ \t]+\\([^ \t\n].*\\)$")
@@ -652,7 +651,7 @@ From a section heading, go to the previous sibling at the same level."
 
 (defun google-colab--open-section-on-edit (overlay after &rest _)
   "Remove the fold covered by OVERLAY before editing its text."
-  (unless after
+  (unless (or after google-colab--changing-section-levels)
     (if (overlay-get overlay 'google-colab-preview-folds)
         (google-colab--discard-section-preview overlay)
       (google-colab--unfold-section overlay))))
@@ -2285,6 +2284,75 @@ Return `ignore' in a code cell body, and nil when no binding applies."
   (interactive)
   (google-colab-move-cell-previous t))
 
+(defun google-colab--shift-section-level (promote)
+  "Demote the current section, or promote it when PROMOTE is non-nil."
+  (barf-if-buffer-read-only)
+  (save-excursion
+    (let* ((bounds (google-colab--cell-bounds))
+           (start (car bounds))
+           (heading (or (google-colab--section-heading bounds)
+                        (user-error "No Colab section at point")))
+           (level (car heading))
+           (fold (google-colab--section-fold-at (nth 2 heading)))
+           (preview (google-colab--section-preview-at start))
+           (collapsed (google-colab--collapsed-section-p bounds heading t))
+           (end (if collapsed
+                    (save-restriction (widen) (google-colab--section-end bounds level))
+                  (cdr bounds))))
+      (when (and promote (= level 1))
+        (user-error "The section is already at the top level"))
+      (when (> end (point-max))
+        (user-error "The section extends beyond the accessible buffer"))
+      (let ((old-end (copy-marker end))
+            (sections (save-restriction
+                        (narrow-to-region start end)
+                        (nreverse (google-colab--sections)))))
+        (unwind-protect
+            (progn
+              (let ((google-colab--changing-section-levels t)
+                    (before-change-functions (remq #'google-colab--remember-section-levels before-change-functions))
+                    (after-change-functions (remq #'google-colab--refontify-text-cell after-change-functions)))
+                (atomic-change-group
+                  (dolist (section sections)
+                    (goto-char (car section))
+                    (forward-line 1)
+                    (skip-chars-forward " \t\n\r")
+                    (if promote (delete-char 1) (insert "#")))))
+              (goto-char start)
+              (when collapsed
+                (save-restriction
+                  (widen)
+                  (let* ((new-level (+ level (if promote -1 1)))
+                         (new-end (google-colab--section-end (google-colab--cell-bounds) new-level)))
+                    (cond
+                     ((and fold (/= new-end old-end))
+                      (move-overlay fold (overlay-start fold)
+                                    (if (< new-end (point-max)) (1- new-end) new-end))
+                      (google-colab--refresh-output-range (overlay-start fold) (max new-end old-end)))
+                     ((and preview (> new-end old-end))
+                      (google-colab--refresh-preview-at old-end new-end))
+                     ((and (not fold) (not preview) (not (google-colab--inside-section-preview-p start)))
+                      (google-colab--preview-section start new-end t))))))
+              (google-colab--refresh-section-guides)
+              (when font-lock-mode
+                (font-lock-flush start (point-max))))
+          (set-marker old-end nil))))))
+
+(defun google-colab-promote-section ()
+  "Decrease the section level, including descendants when collapsed."
+  (interactive)
+  (google-colab--shift-section-level t))
+
+(defun google-colab-demote-section ()
+  "Increase the section level, including descendants when collapsed."
+  (interactive)
+  (google-colab--shift-section-level nil))
+
+(defun google-colab--speed-section-key (command)
+  "Enable COMMAND at the start of a Colab section marker."
+  (when (and (google-colab--speed-cell-key command) (google-colab--text-cell-bounds))
+    command))
+
 (defun google-colab-speed-key-help ()
   "Show the Colab speed keys in the echo area."
   (interactive)
@@ -2294,7 +2362,8 @@ Return `ignore' in a code cell body, and nil when no binding applies."
                   ("u" "parent section" "N/P" "move cell down/up")
                   ("r" "run and select next cell" "i" "interrupt")
                   ("q" "clear output" "d" "delete")
-                  ("Tab" "cycle fold" "Shift+Tab" "cycle all folds"))))
+                  ("Tab" "cycle fold" "Shift+Tab" "cycle all folds")
+                  ("Shift+Left" "promote section" "Shift+Right" "demote section"))))
       (message "%s\n%s\n%s" "Colab speed keys"
                (mapconcat (pcase-lambda (`(,left ,action ,right ,other-action))
                             (format "%-28s%s" (item left action) (item right other-action)))
@@ -2317,6 +2386,8 @@ Return `ignore' in a code cell body, and nil when no binding applies."
                        ("?" . google-colab-speed-key-help)))
       (keymap-set map (car binding)
                   (list 'menu-item "" (cdr binding) :filter #'google-colab--speed-cell-key)))
+    (keymap-set map "S-<left>" '(menu-item "" google-colab-promote-section :filter google-colab--speed-section-key))
+    (keymap-set map "S-<right>" '(menu-item "" google-colab-demote-section :filter google-colab--speed-section-key))
     (dolist (key '("TAB" "<tab>"))
       (keymap-set map key
                   '(menu-item "" google-colab-speed-toggle-section :filter google-colab-speed-folding-key)))
