@@ -218,16 +218,17 @@ Press `?` on the marker to show the speed keys in the minibuffer. Customize
 | `f` | From a code cell, go to the next named code cell before the next heading, if any. Otherwise go to the next sibling section. |
 | `b` | From a code cell, go to its enclosing section. From a section, go to its previous sibling. |
 | `u` | From a code cell, go to its enclosing section. From a section, go to its parent. |
-| `N` / `P` | Move the current cell down or up. A folded section moves as a unit among its siblings. |
-| `d` | Delete the current cell or folded section and save its source in the kill ring. |
+| `N` / `P` | Move the current cell down or up. Folded and previewed sections move as a unit. |
+| `d` | Delete the current cell or the whole folded or previewed section and save its source in the kill ring. |
 | `r` | Run the current cell and move to the next marker. From a section heading, move to the next marker without running the heading. |
 | `i` | Interrupt the current execution. |
 | `q` | Clear the current cell's inline output. |
 | Tab | Cycle a section through folded, separators and titles only, and fully open. From a code cell marker, toggle its body and output. |
 | Shift+Tab | Cycle all sections through folded, titles and separators only, and fully open. |
 
-The section preview shows a vertical guide beside its child cells, with an
-additional guide for each nested subgroup. The default color is `gray30`.
+Sections show nesting guides in the titles-only and fully expanded views.
+Guide indentation follows the number of hashes in each heading. The default
+color is `gray30`.
 Change it with `M-x customize-face RET google-colab-preview-guide-face RET`.
 Inside a code cell, Tab folds or unfolds only from the `# %%` marker line.
 
@@ -290,11 +291,11 @@ Run these commands with `M-x` or bind them in `google-colab-mode-map`.
 | `google-colab-previous-sibling-section` | Jump to the enclosing section from a code cell, or to the previous sibling from a section heading. |
 | `google-colab-toggle-section` | Fold or unfold the section at point, including its subsections. |
 | `google-colab-toggle-all-sections` | Cycle all sections through folded, titles and separators only, and fully open. |
-| `google-colab-move-cell-next` | Move the current or selected marked cells below the next cell. |
-| `google-colab-move-cell-previous` | Move the current or selected marked cells above the previous cell. |
-| `google-colab-delete-cell` | Delete the current cell and save its source text in the kill ring. |
-| `google-colab-insert-code-cell` | Insert a blank code cell below the current cell with two blank lines of padding. |
-| `google-colab-insert-text-cell` | Prompt for a title and insert a section cell below the current cell with two blank lines of padding. Use a numeric prefix to choose the heading level. |
+| `google-colab-move-cell-next` | Move cells down, or move a folded or previewed section after its next sibling. |
+| `google-colab-move-cell-previous` | Move cells up, or move a folded or previewed section before its previous sibling. |
+| `google-colab-delete-cell` | Delete the current cell or the whole folded or previewed section and save its source in the kill ring. |
+| `google-colab-insert-code-cell` | Insert a blank code cell below the current cell or collapsed section. |
+| `google-colab-insert-text-cell` | Prompt for a title and insert a section cell below the current cell or collapsed section. Use a numeric prefix to choose the heading level. |
 | `google-colab-split-cell` | Insert a cell separator at point and move into the new cell. |
 | `google-colab-clear-cell-output` | Clear the inline result of the current cell. |
 | `google-colab-clear-output` | Clear all inline results in the current buffer. |

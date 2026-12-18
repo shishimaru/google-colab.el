@@ -106,7 +106,7 @@
 
 (defface google-colab-preview-guide-face
   '((t :foreground "gray30"))
-  "Face for the vertical guide beside cells in a section preview."
+  "Face for the vertical guide beside cells in a section."
   :group 'google-colab)
 
 (defface google-colab-speed-key-face
@@ -237,6 +237,7 @@ States without a displayable override use their default icons."
 (defvar google-colab-mode)
 (defvar-local google-colab--automatic-session nil)
 (defvar-local google-colab--section-levels-before-change nil)
+(defvar-local google-colab--section-guides nil)
 
 (defconst google-colab--cell-marker "^#[ \t]*%%\\(?:[ \t]\\|$\\)")
 (defconst google-colab--section-heading-regexp "\\(#+\\)[ \t]+\\([^ \t\n].*\\)$")
@@ -501,16 +502,22 @@ Search for its title from BODY-START."
 
 (defun google-colab--remember-section-levels (beg end)
   "Record the section levels affected by an edit between BEG and END."
-  (when font-lock-mode
-    (save-match-data
-      (setq google-colab--section-levels-before-change (google-colab--section-levels-in-change beg end)))))
+  (save-match-data
+    (setq google-colab--section-levels-before-change (google-colab--section-levels-in-change beg end))))
 
 (defun google-colab--refontify-text-cell (beg end _old-length)
   "Refresh text cells near the edit between BEG and END."
-  (when font-lock-mode
-    (save-match-data
-      (unless (equal google-colab--section-levels-before-change (google-colab--section-levels-in-change beg end))
-        (font-lock-flush beg (point-max)))
+  (when (and undo-in-progress
+             (save-excursion
+               (goto-char beg)
+               (and (bolp) (or (eobp) (looking-at-p google-colab--cell-marker)))))
+    (google-colab--refresh-preview-at beg end))
+  (save-match-data
+    (unless (equal google-colab--section-levels-before-change (google-colab--section-levels-in-change beg end))
+      (google-colab--refresh-section-guides)
+      (when font-lock-mode
+        (font-lock-flush beg (point-max))))
+    (when font-lock-mode
       (save-excursion
         ;; Editing a separator can turn the preceding cell into a heading.
         (goto-char (max (point-min) (1- beg)))
@@ -674,9 +681,6 @@ From a section heading, go to the previous sibling at the same level."
 (defun google-colab--discard-section-preview (overlay)
   "Remove the preview at OVERLAY and unfold the cells it hid."
   (let ((folds (cdr (overlay-get overlay 'google-colab-preview-folds))))
-    (when-let ((guide (overlay-get overlay 'google-colab-preview-guide)))
-      (delete-overlay guide))
-    (mapc #'delete-overlay (overlay-get overlay 'google-colab-preview-guides))
     (delete-overlay overlay)
     (mapc #'google-colab--unfold-section folds)))
 
@@ -726,35 +730,44 @@ From a section heading, go to the previous sibling at the same level."
       (google-colab--fold-region start (if (< end (point-max)) (1- end) end)
                                  'google-colab-code-cell))))
 
-(defun google-colab--preview-guide (start end depth)
-  "Make a guide from START to END at outline DEPTH."
-  (when (< start end)
-    (let ((guide (make-overlay start end nil t nil)))
+(defun google-colab--add-section-guide (start end depth)
+  "Add a guide from START to END at outline DEPTH."
+  (when (and (> depth 0) (< start end))
+    (let ((guide (make-overlay start end nil nil t)))
       (overlay-put guide 'line-prefix
                    (propertize (apply #'concat (make-list depth "│ ")) 'face 'google-colab-preview-guide-face))
-      (overlay-put guide 'priority (cons nil depth))
-      guide)))
+      ;; Let the deeper guide win even when a shorter guide is nested inside it.
+      (overlay-put guide 'priority depth)
+      (push guide google-colab--section-guides))))
 
-(defun google-colab--preview-guides (start end headings)
-  "Make guides from START to END for ordered subsection HEADINGS."
-  (let ((guides (list (google-colab--preview-guide start end 1))) stack)
-    (dolist (heading headings)
-      (pcase-let ((`(,marker ,level ,body) heading))
-        (while (and stack (>= (caar stack) level))
-          (let ((guide (cdr (pop stack))))
-            (move-overlay guide (overlay-start guide) marker)))
-        (when-let ((guide (google-colab--preview-guide body end (+ 2 (length stack)))))
-          (push (cons level guide) stack)
-          (push guide guides))))
-    (delq nil guides)))
+(defun google-colab--clear-section-guides ()
+  "Remove the buffer's nesting guides."
+  (mapc #'delete-overlay google-colab--section-guides)
+  (setq google-colab--section-guides nil))
 
-(defun google-colab--preview-section (start fold &optional keep-preview)
-  "Replace FOLD at START with a view of separators and titles only.
+(defun google-colab--refresh-section-guides ()
+  "Rebuild nesting guides from the buffer's heading structure."
+  (save-match-data
+    (save-restriction
+      (widen)
+      (google-colab--clear-section-guides)
+      (let ((start (point-min))
+            (depth 0))
+        (pcase-dolist (`(,marker ,level ,_ ,body) (google-colab--sections))
+          (let ((title-depth (1- level)))
+            (when (/= depth title-depth)
+              (google-colab--add-section-guide start marker depth)
+              (setq start marker))
+            (google-colab--add-section-guide start body title-depth)
+            (setq start body
+                  depth level)))
+        (google-colab--add-section-guide start (point-max) depth)))))
+
+(defun google-colab--preview-section (start end &optional keep-preview)
+  "Show only separators and titles from START to END.
 With KEEP-PREVIEW, record the preview even if there are no bodies to hide."
   (save-excursion
-    (let ((end (min (point-max) (1+ (overlay-end fold))))
-          (children (save-excursion (goto-char start) (cdr (google-colab--cell-bounds))))
-          folds headings)
+    (let (folds)
       (dolist (overlay (overlays-in start end))
         (when-let* ((position (overlay-start overlay))
                     ((<= start position))
@@ -768,18 +781,50 @@ With KEEP-PREVIEW, record the preview even if there are no bodies to hide."
       (while (< (point) end)
         (let* ((bounds (google-colab--cell-bounds))
                (heading (google-colab--section-heading bounds)))
-          (when (and heading (< start (car bounds)))
-            (push (list (car bounds) (car heading) (cdr bounds)) headings))
           (when-let ((body-fold (google-colab--fold-cell-body bounds heading)))
             (push body-fold folds))
           (goto-char (cdr bounds))))
       (when (or folds keep-preview)
         (goto-char start)
         (let ((preview (make-overlay start (line-end-position) nil t nil)))
-          (overlay-put preview 'google-colab-preview-guides (google-colab--preview-guides children end (nreverse headings)))
           (overlay-put preview 'google-colab-preview-folds (cons t folds))
           (overlay-put preview 'evaporate t)
           (overlay-put preview 'modification-hooks '(google-colab--open-section-on-edit)))))))
+
+(defun google-colab--section-end (bounds level)
+  "Return the end of the section at BOUNDS with heading LEVEL."
+  (save-excursion
+    (goto-char (cdr bounds))
+    (while (and (not (eobp))
+                (let* ((cell (google-colab--cell-bounds))
+                       (heading (google-colab--section-heading cell)))
+                  (unless (and heading (<= (car heading) level))
+                    (goto-char (cdr cell))))))
+    (point)))
+
+(defun google-colab--refresh-preview-at (position &optional restored-end)
+  "Refresh previews at POSITION, folding restored cells up to RESTORED-END."
+  (save-match-data
+    (save-restriction
+      (widen)
+      (save-excursion
+        (dolist (overlay (overlays-in (point-min) position))
+          (when-let* (((overlay-get overlay 'google-colab-preview-folds))
+                      (start (overlay-start overlay))
+                      ((< start position))
+                      (bounds (progn (goto-char start) (google-colab--cell-bounds)))
+                      (heading (google-colab--section-heading bounds))
+                      (end (google-colab--section-end bounds (car heading)))
+                      ((<= position end)))
+            (let ((folds (seq-filter #'overlay-buffer (cdr (overlay-get overlay 'google-colab-preview-folds)))))
+              (goto-char position)
+              (while (and restored-end (< (point) (min restored-end end)))
+                (let* ((cell (google-colab--cell-bounds))
+                       (title (google-colab--section-heading cell)))
+                  (when-let ((fold (google-colab--fold-cell-body cell title)))
+                    (push fold folds))
+                  (goto-char (cdr cell))))
+              (overlay-put overlay 'google-colab-preview-folds (cons t folds)))))))))
 
 (defun google-colab--cycle-section (bounds)
   "Cycle the section at BOUNDS through folded, preview, and expanded."
@@ -787,7 +832,7 @@ With KEEP-PREVIEW, record the preview even if there are no bodies to hide."
          (preview (google-colab--section-preview-at start))
          (fold (google-colab--section-fold-at (nth 2 (google-colab--section-heading bounds)))))
     (cond (preview (google-colab--discard-section-preview preview))
-          (fold (google-colab--preview-section start fold))
+          (fold (google-colab--preview-section start (min (point-max) (1+ (overlay-end fold)))))
           (t (google-colab-toggle-section)))))
 
 (defun google-colab-toggle-section ()
@@ -826,7 +871,7 @@ With KEEP-PREVIEW, record the preview even if there are no bodies to hide."
     (cond
      ((seq-every-p (lambda (root) (nth 3 root)) roots)
       (dolist (root roots)
-        (google-colab--preview-section (car root) (nth 3 root) t)))
+        (google-colab--preview-section (car root) (or (car (nth 2 root)) (point-max)) t)))
      ((seq-every-p (lambda (root) (nth 4 root)) roots)
       (dolist (overlay (overlays-in (caar roots) (point-max)))
         (cond
@@ -863,7 +908,7 @@ With KEEP-PREVIEW, record the preview even if there are no bodies to hide."
 
 (defun google-colab--transpose-cells (start middle end &optional keep-folds)
   "Swap adjacent blocks at START and MIDDLE, ending at END.
-When KEEP-FOLDS is non-nil, move section folds within the blocks."
+When KEEP-FOLDS is non-nil, preserve folds and previews in the moved blocks."
   ;; Leave the separator and any final newline in place.
   (let* ((right-end (if (eq (char-before end) ?\n) (1- end) end))
          (new-middle (+ start (- right-end middle) 1))
@@ -882,7 +927,9 @@ When KEEP-FOLDS is non-nil, move section folds within the blocks."
          ((or (overlay-get overlay 'google-colab-cell-status)
               (seq-some (lambda (property) (overlay-get overlay property)) google-colab--output-properties))
           (push (list overlay (funcall new-position from) (funcall new-position to)) results))
-         ((and keep-folds (eq (overlay-get overlay 'invisible) 'google-colab-section)
+         ((and keep-folds (overlay-get overlay 'google-colab-preview-folds))
+          (push (list overlay (funcall new-position from) (funcall new-position to)) results))
+         ((and keep-folds (memq (overlay-get overlay 'invisible) '(google-colab-section google-colab-code-cell))
                (<= start from) (<= to end))
           ;; Leave the newline before the next heading visible.
           (let ((new-end (cond ((and (< from middle) (= to (1- middle)))
@@ -896,6 +943,8 @@ When KEEP-FOLDS is non-nil, move section folds within the blocks."
       (transpose-regions start (1- middle) middle right-end))
     (dolist (result results)
       (apply #'move-overlay result))
+    (when google-colab-mode
+      (google-colab--refresh-section-guides))
     (google-colab--refresh-output-range start end)
     (when (and pending (<= start pending end))
       (set-marker location (cond ((= pending start) start)
@@ -903,6 +952,22 @@ When KEEP-FOLDS is non-nil, move section folds within the blocks."
                                  ((= pending end) new-middle)
                                  (t (funcall new-position pending)))))
     (goto-char cursor)))
+
+(defun google-colab--previous-collapsed-section-start (position)
+  "Return the start of a collapsed section ending at POSITION, if any."
+  (save-excursion
+    (goto-char position)
+    (when-let ((level (car (google-colab--section-heading (google-colab--cell-bounds)))))
+      (let ((limit most-positive-fixnum) start marker)
+        (while (and (>= limit level) (setq marker (google-colab--find-cell-marker t)))
+          (let* ((bounds (google-colab--cell-bounds))
+                 (heading (google-colab--section-heading bounds))
+                 (depth (car heading)))
+            (when (and depth (< depth limit))
+              (setq limit depth)
+              (when (and (>= depth level) (google-colab--collapsed-section-p bounds heading t))
+                (setq start marker)))))
+        start))))
 
 (defun google-colab--move-cell (backward)
   "Move the current or selected marked cells, moving BACKWARD if non-nil."
@@ -916,31 +981,51 @@ When KEEP-FOLDS is non-nil, move section folds within the blocks."
                 (cdr (google-colab--cell-bounds)))))
     (unless (save-excursion (goto-char start) (looking-at google-colab--cell-marker))
       (user-error "The current cell needs a # %% marker to move"))
-    (let* ((left (if backward
-                     (or (save-excursion (goto-char start) (google-colab--find-cell-marker t))
+    (let* ((neighbor (save-restriction
+                       (widen)
+                       (if backward
+                           (google-colab--previous-collapsed-section-start start)
+                         (when (< end (point-max))
+                           (save-excursion
+                             (goto-char end)
+                             (google-colab--collapsed-section-end (google-colab--cell-bounds) t))))))
+           (left (if backward
+                     (or neighbor
+                         (save-excursion (goto-char start) (google-colab--find-cell-marker t))
                          (user-error "No previous marked Colab cell"))
                    start))
            (middle (if backward start end))
            (right (if backward
                       end
                     (when (= end (point-max)) (user-error "No next Colab cell"))
-                    (save-excursion (goto-char end) (cdr (google-colab--cell-bounds)))))
+                    (or neighbor (save-excursion (goto-char end) (cdr (google-colab--cell-bounds))))))
            (moved-end (if backward (+ left (- end start) (if (eq (char-before end) ?\n) 0 1)) right)))
+      (unless (<= (point-min) left right (point-max))
+        (user-error "The cell move extends beyond the accessible buffer"))
       (when selected (goto-char start))
-      (google-colab--transpose-cells left middle right)
+      (google-colab--transpose-cells left middle right neighbor)
       (when selected
         (if point-after-mark
             (progn (set-mark (point)) (goto-char moved-end))
           (set-mark moved-end))
         (activate-mark)))))
 
+(defun google-colab--section-hidden-descendants-p (bounds heading)
+  "Return non-nil if any descendant of the section at BOUNDS is folded.
+HEADING supplies the section level."
+  (save-restriction
+    (widen)
+    (seq-some (lambda (overlay)
+                (memq (overlay-get overlay 'invisible) '(google-colab-section google-colab-code-cell)))
+              (overlays-in (cdr bounds) (google-colab--section-end bounds (car heading))))))
+
 (defun google-colab--move-folded-section (backward)
-  "Move a folded heading's section among its siblings, BACKWARD if non-nil.
-Return non-nil if a folded section was moved."
+  "Move a folded or previewed section among its siblings.
+Move BACKWARD if non-nil.  Return non-nil after moving a section."
   (unless (use-region-p)
     (let ((bounds (google-colab--cell-bounds)))
       (when-let* ((heading (google-colab--section-heading bounds))
-                  (fold (google-colab--section-fold-at (nth 2 heading))))
+                  ((google-colab--collapsed-section-p bounds heading t)))
         (let* ((start (car bounds))
                (level (car heading))
                (sections (seq-filter (lambda (section) (<= (nth 1 section) level))
@@ -965,15 +1050,17 @@ Return non-nil if a folded section was moved."
 
 (defun google-colab-move-cell-next (&optional include-folded-section)
   "Move the current or selected marked cells below the next cell.
-With INCLUDE-FOLDED-SECTION non-nil, move a folded section after its next sibling."
-  (interactive)
+Interactively, move a folded or previewed section after its next sibling.
+From Lisp, pass INCLUDE-FOLDED-SECTION non-nil to move the whole section."
+  (interactive (list t))
   (unless (and include-folded-section (google-colab--move-folded-section nil))
     (google-colab--move-cell nil)))
 
 (defun google-colab-move-cell-previous (&optional include-folded-section)
   "Move the current or selected marked cells above the previous cell.
-With INCLUDE-FOLDED-SECTION non-nil, move a folded section before its previous sibling."
-  (interactive)
+Interactively, move a folded or previewed section before its previous sibling.
+From Lisp, pass INCLUDE-FOLDED-SECTION non-nil to move the whole section."
+  (interactive (list t))
   (unless (and include-folded-section (google-colab--move-folded-section t))
     (google-colab--move-cell t)))
 
@@ -993,30 +1080,30 @@ With INCLUDE-FOLDED-SECTION non-nil, move a folded section before its previous s
 
 (defun google-colab-delete-cell (&optional include-folded-section)
   "Delete the current Python cell and save its source in the kill ring.
-With INCLUDE-FOLDED-SECTION non-nil, also delete the contents of a
-folded section when its heading cell is current."
-  (interactive)
+Interactively, delete the whole folded or previewed section when point
+is on its heading cell.  From Lisp, pass INCLUDE-FOLDED-SECTION non-nil
+to include the section's contents."
+  (interactive (list t))
   (barf-if-buffer-read-only)
   (let* ((bounds (google-colab--cell-bounds))
          (start (car bounds))
-         (fold (when-let ((heading (and include-folded-section (google-colab--section-heading bounds))))
-                 (google-colab--section-fold-at (nth 2 heading))))
-         (end (if fold
-                  (save-restriction
-                    (widen)
-                    ;; The fold leaves the newline before the next heading visible.
-                    (min (point-max) (1+ (overlay-end fold))))
-                (cdr bounds)))
+         (section-end (when include-folded-section
+                        (save-restriction
+                          (widen)
+                          (google-colab--collapsed-section-end (google-colab--cell-bounds) t))))
+         (end (or section-end (cdr bounds)))
          (process (google-colab--execution))
          (location (and process (process-get process 'google-colab-location))))
     (when (> end (point-max))
-      (user-error "The folded section extends beyond the accessible buffer"))
+      (user-error "The section extends beyond the accessible buffer"))
     (when (and location (eq (marker-buffer location) (current-buffer))
                (< start location) (<= location end))
       (set-marker location nil))
     (google-colab--forget-last-cells start end)
     (google-colab--remove-cell-display start end)
-    (kill-region start end)))
+    (kill-region start end)
+    (when section-end
+      (google-colab--refresh-preview-at start))))
 
 (defun google-colab--cell-leading-padding ()
   "Return the newlines needed for two blank lines before point."
@@ -1057,10 +1144,20 @@ With PAD non-nil, leave two blank lines around the inserted cell."
     (deactivate-mark)
     (backward-char (length suffix))))
 
+(defun google-colab--cell-insertion-point (bounds)
+  "Return the position below the cell or collapsed section at BOUNDS."
+  (let ((position (or (save-restriction
+                        (widen)
+                        (google-colab--collapsed-section-end (google-colab--cell-bounds) t))
+                      (cdr bounds))))
+    (when (> position (point-max))
+      (user-error "The section extends beyond the accessible buffer"))
+    position))
+
 (defun google-colab-insert-code-cell ()
   "Insert a blank code cell below the current cell with two blank lines of padding."
   (interactive)
-  (google-colab--insert-cell-at (cdr (google-colab--cell-bounds)) "" t))
+  (google-colab--insert-cell-at (google-colab--cell-insertion-point (google-colab--cell-bounds)) "" t))
 
 (defun google-colab-insert-text-cell (title &optional level)
   "Insert a text cell below the current cell with heading TITLE and padding.
@@ -1076,7 +1173,8 @@ With a numeric prefix argument, use LEVEL as the heading depth."
     (when (or (string-match-p google-colab--cell-marker heading)
               (string-match-p google-colab--directive heading))
       (user-error "The title would create a cell marker or Colab directive"))
-    (google-colab--insert-cell-at (cdr (google-colab--cell-bounds)) (concat heading "\n# ") t)))
+    (google-colab--insert-cell-at (google-colab--cell-insertion-point (google-colab--cell-bounds))
+                                  (concat heading "\n# ") t)))
 
 (defun google-colab-split-cell ()
   "Split the current Python cell at point and move into the new cell."
@@ -1087,7 +1185,14 @@ With a numeric prefix argument, use LEVEL as the heading depth."
               (beginning-of-line)
               (looking-at google-colab--cell-marker)))
     (user-error "Place point outside strings and cell markers to split a Colab cell"))
-  (pcase-let* ((`(,start . ,end) (google-colab--cell-bounds))
+  (pcase-let* ((bounds (google-colab--cell-bounds))
+               (`(,start . ,end) bounds)
+               (preview (google-colab--section-preview-at start))
+               (fold (when-let ((heading (google-colab--section-heading bounds)))
+                       (google-colab--section-fold-at (nth 2 heading))))
+               (body-folds (seq-filter (lambda (overlay)
+                                         (eq (overlay-get overlay 'invisible) 'google-colab-code-cell))
+                                       (overlays-in start end)))
                (limit (copy-marker end t))
                (process (google-colab--execution))
                (location (and process (process-get process 'google-colab-location))))
@@ -1101,6 +1206,11 @@ With a numeric prefix argument, use LEVEL as the heading depth."
             (insert "# %%\n")
             (when (looking-at google-colab--cell-marker)
               (save-excursion (insert "\n"))))
+          (when preview
+            (google-colab--discard-section-preview preview))
+          (when fold
+            (google-colab--unfold-section fold))
+          (mapc #'google-colab--unfold-section body-folds)
           (when (and location (eq (marker-buffer location) (current-buffer))
                      (< start location) (<= location limit))
             (set-marker location nil))
@@ -1860,15 +1970,35 @@ PACKAGES-READY is the source directory and package list just sent to the kernel.
         (force-mode-line-update t)
         (message "Colab queued runs: %d (%s)" (length queue) session)))))
 
-(defun google-colab--section-run-end (bounds)
-  "Return the end of the folded or previewed section at BOUNDS."
+(defun google-colab--inside-section-preview-p (position)
+  "Return non-nil if POSITION is inside a section's titles-only preview."
+  (save-restriction
+    (widen)
+    (save-excursion
+      (seq-some (lambda (overlay)
+                  (when-let* (((overlay-get overlay 'google-colab-preview-folds))
+                              (start (overlay-start overlay))
+                              ((< start position))
+                              (bounds (progn (goto-char start) (google-colab--cell-bounds)))
+                              (heading (google-colab--section-heading bounds)))
+                    (< position (google-colab--section-end bounds (car heading)))))
+                (overlays-in (point-min) position)))))
+
+(defun google-colab--collapsed-section-p (bounds heading include-parent-preview)
+  "Return non-nil if the section at BOUNDS with HEADING is folded or previewed.
+With INCLUDE-PARENT-PREVIEW, include a parent's preview if descendants are hidden."
+  (or (google-colab--section-fold-at (nth 2 heading))
+      (google-colab--section-preview-at (car bounds))
+      (and include-parent-preview
+           (google-colab--inside-section-preview-p (car bounds))
+           (google-colab--section-hidden-descendants-p bounds heading))))
+
+(defun google-colab--collapsed-section-end (bounds &optional include-parent-preview)
+  "Return the end of the folded or previewed section at BOUNDS.
+With INCLUDE-PARENT-PREVIEW, include headings inside a parent's preview."
   (when-let* ((heading (google-colab--section-heading bounds))
-              ((or (google-colab--section-fold-at (nth 2 heading))
-                   (google-colab--section-preview-at (car bounds)))))
-    (let ((next (seq-find (lambda (entry)
-                            (and (> (car entry) (car bounds)) (<= (nth 1 entry) (car heading))))
-                          (google-colab--sections))))
-      (or (car next) (point-max)))))
+              ((google-colab--collapsed-section-p bounds heading include-parent-preview)))
+    (google-colab--section-end bounds (car heading))))
 
 (defun google-colab--run-focused-cell (bounds section-end)
   "Run the cell at BOUNDS, or its section through SECTION-END."
@@ -1881,7 +2011,7 @@ PACKAGES-READY is the source directory and package list just sent to the kernel.
   "Run the focused cell, or queue code from a folded or previewed section."
   (interactive)
   (let ((bounds (google-colab--cell-bounds)))
-    (google-colab--run-focused-cell bounds (google-colab--section-run-end bounds))))
+    (google-colab--run-focused-cell bounds (google-colab--collapsed-section-end bounds))))
 
 (defun google-colab-run-selection ()
   "Run or queue the active selection on Colab."
@@ -1899,7 +2029,7 @@ PACKAGES-READY is the source directory and package list just sent to the kernel.
   "Run the current cell or section and move past it, if possible."
   (interactive)
   (let* ((bounds (google-colab--cell-bounds))
-         (section-end (google-colab--section-run-end bounds))
+         (section-end (google-colab--collapsed-section-end bounds))
          (next (or section-end (cdr bounds))))
     (google-colab--run-focused-cell bounds section-end)
     (when (< next (point-max))
@@ -1911,9 +2041,10 @@ PACKAGES-READY is the source directory and package list just sent to the kernel.
   (interactive)
   (barf-if-buffer-read-only)
   (let* ((bounds (google-colab--cell-bounds))
-         (section-end (google-colab--section-run-end bounds)))
+         (section-end (google-colab--collapsed-section-end bounds))
+         (position (google-colab--cell-insertion-point bounds)))
     (google-colab--run-focused-cell bounds section-end)
-    (google-colab--insert-cell-at (or section-end (cdr bounds)) "")))
+    (google-colab--insert-cell-at position "")))
 
 (defun google-colab--enclosing-fold (position)
   "Return the outermost section fold covering POSITION."
@@ -2140,7 +2271,7 @@ Return `ignore' in a code cell body, and nil when no binding applies."
           (google-colab--fold-cell-body bounds))))))
 
 (defun google-colab--speed-delete-cell ()
-  "Delete the Colab cell, including its folded section if present."
+  "Delete the Colab cell or the whole folded or previewed section."
   (interactive)
   (google-colab-delete-cell t))
 
@@ -2203,10 +2334,12 @@ Return `ignore' in a code cell body, and nil when no binding applies."
   (if google-colab-mode
       (progn
         (font-lock-add-keywords nil google-colab--cell-keywords 'append)
+        (google-colab--refresh-section-guides)
         (add-hook 'before-change-functions #'google-colab--remember-section-levels nil t)
         (add-hook 'after-change-functions #'google-colab--refontify-text-cell t t))
     (remove-hook 'before-change-functions #'google-colab--remember-section-levels t)
     (remove-hook 'after-change-functions #'google-colab--refontify-text-cell t)
+    (google-colab--clear-section-guides)
     (save-restriction
       (widen)
       (dolist (overlay (overlays-in (point-min) (point-max)))
