@@ -101,6 +101,9 @@ Unspecified statuses use their defaults.
 
 ### Inline results
 
+Text output streams inline as Colab sends it while the cell runs. Tables and
+plots are formatted when the run finishes.
+
 The mouse wheel scrolls the Python buffer even when the pointer is over a
 result. Hold Shift while scrolling to move through a long result in place.
 Tables show one line per row. Scroll sideways over a wide table to see more

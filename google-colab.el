@@ -1222,16 +1222,44 @@ With SECTION-START, clear old direct results within that section."
 
 (defun google-colab--filter (process chunk)
   "Collect output CHUNK from PROCESS."
-  (process-put process 'google-colab-output (cons chunk (process-get process 'google-colab-output))))
+  (process-put process 'google-colab-output (cons chunk (process-get process 'google-colab-output)))
+  (when-let ((location (process-get process 'google-colab-location)))
+    (when (and (marker-buffer location) (not (process-get process 'google-colab-output-timer)))
+      (process-put process 'google-colab-output-timer
+                   (run-at-time 0.2 nil #'google-colab--show-streaming-output process)))))
 
-(defun google-colab--output (process)
-  "Return PROCESS output with terminal codes and CLI update notices removed."
-  (let* ((ansi-color-context nil)
-         (output (ansi-color-filter-apply (apply #'concat (reverse (process-get process 'google-colab-output)))))
-         (notices (concat "^\\[colab\\] \\(?:A new version of Colab CLI is available:"
-                          "\\|You can run 'colab update\\|Run 'colab update\\|To silence this check,\\).*"
-                          "\\(?:\n\\|\\'\\)")))
-    (replace-regexp-in-string notices "" output)))
+(defun google-colab--output (process &optional limit)
+  "Return clean PROCESS output, optionally limited to the last LIMIT characters."
+  (let ((chunks (process-get process 'google-colab-output))
+        (ansi-color-context nil)
+        (notices (concat "^\\[colab\\] \\(?:A new version of Colab CLI is available:"
+                         "\\|You can run 'colab update\\|Run 'colab update\\|To silence this check,\\).*"
+                         "\\(?:\n\\|\\'\\)"))
+        parts)
+    (if limit
+        (while (and chunks (> limit 0))
+          (let* ((chunk (pop chunks))
+                 (size (length chunk)))
+            (push (substring chunk (max 0 (- size limit))) parts)
+            (setq limit (- limit size))))
+      (setq parts (reverse chunks)))
+    (replace-regexp-in-string notices "" (ansi-color-filter-apply (apply #'concat parts)))))
+
+(defun google-colab--strip-image-notice (output plot)
+  "Remove the CLI notice about PLOT from OUTPUT."
+  (let ((notice (regexp-quote (format "[Image saved to: %s]" plot))))
+    (replace-regexp-in-string (concat "^" notice "\\(?:\n\\|\\'\\)") "" output)))
+
+(defun google-colab--show-streaming-output (process)
+  "Display the latest text from an active cell PROCESS."
+  (process-put process 'google-colab-output-timer nil)
+  (when-let* (((process-live-p process))
+              (location (process-get process 'google-colab-location))
+              ((marker-buffer location)))
+    (google-colab--show-output
+     (google-colab--strip-image-notice (google-colab--output process 32768)
+                                      (process-get process 'google-colab-plot))
+     nil location t)))
 
 (defun google-colab--mode-line-sessions ()
   "Return the session names monitored by buffers with Colab mode enabled."
@@ -1485,6 +1513,8 @@ SECTION-RUN pairs the heading's status overlay with the last-cell flag."
               (google-colab--run
                "exec" (list "--output-image" plot) "Running cell on Colab…"
                (lambda (status output)
+                 (when-let ((timer (process-get process 'google-colab-output-timer)))
+                   (cancel-timer timer))
                  (let ((cancelled (process-get process 'google-colab-cancelled))
                        (failed (or (not (zerop status)) (google-colab--execution-error-p output)))
                        completed)
@@ -1497,10 +1527,7 @@ SECTION-RUN pairs the heading's status overlay with the last-cell flag."
                                ((not (zerop status)) (message "Colab cell failed (exit %d, %s)" status session))
                                (failed (message "Colab cell failed (%s)" session))
                                (t (message "Colab cell finished (%s)" session)))
-                         (let ((image-notice (regexp-quote (format "[Image saved to: %s]" plot))))
-                           (google-colab--show-output
-                            (replace-regexp-in-string (concat "^" image-notice "\\(?:\n\\|\\'\\)") "" output)
-                            plot location))
+                         (google-colab--show-output (google-colab--strip-image-notice output plot) plot location)
                          (setq completed t))
                      (set-marker location nil)
                      (when (and section-run (or (cdr section-run) failed cancelled (not completed)))
@@ -1515,6 +1542,7 @@ SECTION-RUN pairs the heading's status overlay with the last-cell flag."
         (set-marker location nil)
         (delete-file plot)))
     (process-put process 'google-colab-location location)
+    (process-put process 'google-colab-plot plot)
     (if cell
         (progn
           (google-colab--clear-cell-output start end)

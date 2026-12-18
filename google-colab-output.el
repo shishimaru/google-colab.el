@@ -449,7 +449,7 @@ Return non-nil when the crop changes."
               (google-colab--show-output-lines overlay (overlay-get overlay 'google-colab-output-first)))))))))
 
 (defun google-colab--render-output (overlay text)
-  "Render TEXT on OVERLAY, with scrolling for long results, tables and plots."
+  "Render TEXT on OVERLAY, initially showing its newest lines."
   (let* ((lines (split-string (string-remove-suffix "\n" text) "\n"))
          (table-lines (seq-filter (lambda (line) (get-text-property 0 'google-colab-table line)) lines))
          (plot (seq-some (lambda (line) (get-text-property 0 'google-colab-plot-image line)) lines)))
@@ -468,15 +468,18 @@ Return non-nil when the crop changes."
     (if (or table-lines plot (> (length lines) google-colab--output-visible-lines))
         (progn
           (overlay-put overlay 'google-colab-output-lines (vconcat lines))
-          (google-colab--show-output-lines overlay 0))
+          (google-colab--show-output-lines
+           overlay (max 0 (- (length lines) google-colab--output-visible-lines))))
       (overlay-put overlay 'google-colab-output-lines nil)
       (google-colab--set-output-display overlay text))))
 
-(defun google-colab--show-output (output plot location)
-  "Display OUTPUT and the image from PLOT at LOCATION."
+(defun google-colab--show-output (output plot location &optional streaming)
+  "Display OUTPUT and any PLOT at LOCATION.
+With STREAMING, display the newest text without formatting tables."
   (when-let ((source (marker-buffer location)))
-    (let* ((output (google-colab--format-tables (string-trim output "\n+" "\n+")))
-           (image (when (> (file-attribute-size (file-attributes plot)) 0)
+    (let* ((trimmed (string-trim output "\n+" "\n+"))
+           (output (if streaming trimmed (google-colab--format-tables trimmed)))
+           (image (when (and plot (> (file-attribute-size (file-attributes plot)) 0))
                     (with-temp-buffer
                       (set-buffer-multibyte nil)
                       (insert-file-contents-literally plot)
