@@ -27,7 +27,7 @@ https://github.com/user-attachments/assets/d55bb351-277f-44b7-96a7-6417e8fe3899
 
 Once `google-colab` is available on [MELPA](https://melpa.org/), install it with
 `M-x package-install RET google-colab RET`.  To use a local checkout, put the
-directory containing `google-colab.el` on your load path.
+directory containing `google-colab.el` and `google-colab-output.el` on your load path.
 
 ```emacs-lisp
 (add-to-list 'load-path "/path/to/google-colab")
@@ -183,7 +183,8 @@ built-in Emacs completion by default. If you have Helm installed, set
 
 Use `M-x google-colab-toggle-section` to fold or unfold the current section,
 or `M-x google-colab-toggle-all-sections` to toggle folding across the file.
-You can run a folded section from its heading and expand it to see cell outputs.
+You can run a folded or previewed section from its heading and expand it to
+see cell outputs. In a fully expanded section, Run Cell runs the focused cell.
 
 ## Keyboard shortcuts
 
@@ -249,7 +250,7 @@ Run these commands with `M-x` or bind them in `google-colab-mode-map`.
 
 | Command | Action |
 | --- | --- |
-| `google-colab-run-cell` | Run the current code or text cell, or all code cells in the focused folded section. |
+| `google-colab-run-cell` | Run the current cell or queue descendant code from a folded or previewed section. |
 | `google-colab-run-selection` | Run the active region. |
 | `google-colab-send-cell` | Run the active region if one is selected, or run the current cell. |
 | `google-colab-run-cell-and-next` | Run the current cell and move point to the next cell if there is one. |

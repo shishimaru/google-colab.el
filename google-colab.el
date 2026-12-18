@@ -42,7 +42,6 @@
 (require 'ansi-color)
 (require 'cl-lib)
 (require 'imenu)
-(require 'mwheel)
 (require 'seq)
 (require 'subr-x)
 (require 'url-http)
@@ -59,12 +58,11 @@
   "Run Python cells in a Google Colab session."
   :group 'tools)
 
-(defface google-colab-output-face
-  '((((class color) (background dark)) :background "gray20" :foreground "gainsboro" :extend t)
-    (((class color) (background light)) :background "gray90" :foreground "gray15" :extend t)
-    (t :extend t))
-  "Face for inline Colab cell output."
-  :group 'google-colab)
+(eval-and-compile
+  (let ((source (or load-file-name (bound-and-true-p byte-compile-current-file) buffer-file-name)))
+    (require 'google-colab-output
+             (when source
+               (expand-file-name "google-colab-output" (file-name-directory source))))))
 
 (defface google-colab-cell-separator-face
   '((((class color) (background dark)) :background "#203b65" :foreground "gainsboro" :extend t)
@@ -213,8 +211,6 @@ States without a displayable override use their default icons."
 (defvar google-colab--compute-units nil)
 (defvar google-colab--compute-unit-rate nil)
 (defvar google-colab--mode-line-timer nil)
-(defvar google-colab--output-map)
-(defvar google-colab--long-output-map)
 (defvar google-colab-mode)
 (defvar-local google-colab--automatic-session nil)
 (defvar-local google-colab--section-levels-before-change nil)
@@ -222,10 +218,6 @@ States without a displayable override use their default icons."
 (defconst google-colab--cell-marker "^#[ \t]*%%\\(?:[ \t]\\|$\\)")
 (defconst google-colab--section-heading-regexp "\\(#+\\)[ \t]+\\([^ \t\n].*\\)$")
 (defconst google-colab--directive "^#[ \t]*\\(?:![ \t]*\\([^ \t\n].*\\)\\|%%time[ \t]*\\)$")
-(defconst google-colab--output-properties '(google-colab-output my-colab-output my-colab-plot))
-(defconst google-colab--output-visible-lines 20
-  "Number of lines shown at once for long inline output.")
-
 (defun google-colab--session-name ()
   "Return the explicit or file-specific Colab session name for this buffer."
   (or google-colab-session-name
@@ -665,6 +657,11 @@ From a section heading, go to the previous sibling at the same level."
     (delete-overlay overlay)
     (mapc #'google-colab--unfold-section folds)))
 
+(defun google-colab--section-preview-at (start)
+  "Return the preview overlay on the section marker at START."
+  (seq-find (lambda (overlay) (overlay-get overlay 'google-colab-preview-folds))
+            (overlays-at start)))
+
 (defun google-colab--section-title-end (marker limit)
   "Return the end of the section title line after MARKER, searching up to LIMIT."
   (save-excursion
@@ -694,12 +691,6 @@ From a section heading, go to the previous sibling at the same level."
                     (and (= start (overlay-start overlay))
                          (eq (overlay-get overlay 'invisible) 'google-colab-section)))
                   (overlays-at start)))))
-
-(defun google-colab--folded-section-end (heading)
-  "Return the position after the folded section for HEADING, if folded."
-  (when-let* ((start (nth 2 heading))
-              (fold (google-colab--section-fold-at start)))
-    (min (point-max) (1+ (overlay-end fold)))))
 
 (defun google-colab--fold-cell-body (bounds &optional heading)
   "Fold the body at BOUNDS, leaving the marker and any HEADING title visible."
@@ -769,8 +760,7 @@ From a section heading, go to the previous sibling at the same level."
 (defun google-colab--cycle-section (bounds)
   "Cycle the section at BOUNDS through folded, preview, and expanded."
   (let* ((start (car bounds))
-         (preview (seq-find (lambda (overlay) (overlay-get overlay 'google-colab-preview-folds))
-                            (overlays-at start)))
+         (preview (google-colab--section-preview-at start))
          (fold (google-colab--section-fold-at (nth 2 (google-colab--section-heading bounds)))))
     (cond (preview (google-colab--discard-section-preview preview))
           (fold (google-colab--preview-section start fold))
@@ -947,11 +937,6 @@ With INCLUDE-FOLDED-SECTION non-nil, move a folded section before its previous s
   (unless (and include-folded-section (google-colab--move-folded-section t))
     (google-colab--move-cell t)))
 
-(defun google-colab--remove-output (start end)
-  "Remove inline Colab overlays between START and END."
-  (dolist (property google-colab--output-properties)
-    (remove-overlays start end property t)))
-
 (defun google-colab--remove-cell-display (start end)
   "Remove Colab output and cell status overlays between START and END."
   (google-colab--remove-output start end)
@@ -1084,36 +1069,11 @@ With a numeric prefix argument, use LEVEL as the heading depth."
           (deactivate-mark))
       (set-marker limit nil))))
 
-(defun google-colab-clear-output ()
-  "Clear inline Colab results from the current buffer."
-  (interactive)
-  (save-restriction
-    (widen)
-    (google-colab--remove-output (point-min) (point-max))))
-
-(defun google-colab--clear-cell-output (start end)
-  "Clear inline output for the cell from START to END."
-  (when (< start end)
-    ;; Older overlays at a cell boundary belong to the preceding cell.
-    (google-colab--remove-output (1+ start) end)
-    (google-colab--remove-output end end)))
-
 (defun google-colab-clear-cell-output ()
   "Clear the inline Colab result of the focused cell."
   (interactive)
   (let ((bounds (google-colab--cell-bounds)))
     (google-colab--clear-cell-output (car bounds) (cdr bounds))))
-
-(defun google-colab--clear-result-at (end)
-  "Clear the result for code ending at END and return its display position."
-  (save-excursion
-    (goto-char end)
-    (google-colab--remove-output (point) (point))
-    (when (and (bolp) (not (bobp)))
-      (backward-char))
-    (end-of-line)
-    (google-colab--remove-output (point) (point))
-    (point)))
 
 (defun google-colab--align-cell-status (overlay after &rest _)
   "Align the status OVERLAY with its header AFTER insertion at its end."
@@ -1191,18 +1151,22 @@ With a numeric prefix argument, use LEVEL as the heading depth."
     (overlay-put overlay 'before-string (when fringe label))
     (overlay-put overlay 'after-string (unless fringe label))))
 
-(defun google-colab--refresh-section-status (start body level session)
-  "Refresh the heading at START for SESSION, with BODY at outline LEVEL."
+(defun google-colab--refresh-section-status (start body level session &optional reset)
+  "Refresh the heading at START for SESSION, with BODY at outline LEVEL.
+With RESET, clear the heading's previous direct result."
   (let ((badge (google-colab--status-overlay-at start)))
     (unless (and badge (overlay-get badge 'google-colab-section-running))
       (let ((state (google-colab--section-run-state body level)))
         (when (or badge state)
           (setq badge (or badge (google-colab--cell-status-overlay start session)))
+          (when (and reset (not (eq (overlay-get badge 'google-colab-cell-state) 'running)))
+            (overlay-put badge 'google-colab-cell-state nil))
           (overlay-put badge 'google-colab-section-result state)
           (google-colab--refresh-cell-status badge))))))
 
-(defun google-colab--refontify-separator (start session)
-  "Refresh the separator at START and its enclosing section indicators for SESSION."
+(defun google-colab--refontify-separator (start session &optional section-start)
+  "Refresh the separator at START and its enclosing indicators for SESSION.
+With SECTION-START, clear old direct results within that section."
   (save-restriction
     (widen)
     (save-excursion
@@ -1217,13 +1181,14 @@ With a numeric prefix argument, use LEVEL as the heading depth."
             (when-let ((heading (google-colab--section-heading (cons marker end))))
               (when (< (car heading) level)
                 (setq level (car heading))
-                (google-colab--refresh-section-status marker end level session)
+                (google-colab--refresh-section-status marker end level session
+                                                     (and section-start (>= marker section-start)))
                 (when font-lock-mode
                   (font-lock-flush marker (line-beginning-position 2)))))
             (setq end marker)))))))
 
-(defun google-colab--set-cell-status (overlay state)
-  "Display execution STATE beside the cell header covered by OVERLAY."
+(defun google-colab--set-cell-status (overlay state &optional section-start)
+  "Display STATE on OVERLAY.  With SECTION-START, reset that section's headings."
   (when (and overlay (overlay-buffer overlay))
     (when (eq state 'running)
       (let ((previous (overlay-get overlay 'google-colab-cell-state)))
@@ -1233,7 +1198,8 @@ With a numeric prefix argument, use LEVEL as the heading depth."
     (google-colab--refresh-cell-status overlay)
     (with-current-buffer (overlay-buffer overlay)
       (google-colab--refontify-separator (overlay-start overlay)
-                                       (overlay-get overlay 'google-colab-cell-session)))))
+                                       (overlay-get overlay 'google-colab-cell-session)
+                                       section-start))))
 
 (defun google-colab--change-cell-queued (overlay change)
   "Adjust the pending run count on OVERLAY by CHANGE and update its label."
@@ -1242,437 +1208,17 @@ With a numeric prefix argument, use LEVEL as the heading depth."
       (overlay-put overlay 'google-colab-cell-queued (+ count change))
       (google-colab--refresh-cell-status overlay))))
 
+(defun google-colab--change-entry-queued (entry change)
+  "Adjust the queued count for ENTRY's cell and section heading by CHANGE."
+  (google-colab--change-cell-queued (nth 4 entry) change)
+  (google-colab--change-cell-queued (car (nth 5 entry)) change))
+
 (defun google-colab--set-section-running (overlay running)
   "Show or clear the running indicator for a folded section on OVERLAY."
   (when (and overlay (overlay-buffer overlay)
              (not (eq running (overlay-get overlay 'google-colab-section-running))))
     (overlay-put overlay 'google-colab-section-running running)
     (google-colab--set-cell-status overlay (and running 'running))))
-
-(defun google-colab--table-cells (row)
-  "Split a serialized table ROW into cells, including empty cells."
-  (let* ((row (concat " " (string-trim (string-replace "\t" " " row)) " "))
-         (start 0)
-         (pos 1)
-         cells)
-    (while (string-match "|" row pos)
-      (setq pos (match-end 0))
-      ;; Empty fields can share a space between two separators.
-      (when (and (eq (aref row (- pos 2)) ?\s) (eq (aref row pos) ?\s))
-        (push (string-trim (substring row start (1- pos))) cells)
-        (setq start pos)))
-    (nreverse (cons (string-trim (substring row start)) cells))))
-
-(defun google-colab--format-table (rows)
-  "Align table ROWS, keeping each row on one line."
-  (let ((widths (make-list (length (car rows)) 0))
-        aligned)
-    (dolist (row rows)
-      (setq widths (seq-mapn #'max widths (mapcar #'string-width row))))
-    (dolist (row rows)
-      (push (concat "| "
-                    (mapconcat #'identity
-                               (seq-mapn (lambda (cell column)
-                                           (concat cell (make-string (- column (string-width cell)) ?\s)))
-                                         row widths)
-                               " | ")
-                    " |")
-            aligned)
-      (when (eq row (car rows))
-        (push (concat "|" (mapconcat (lambda (column) (make-string (+ column 2) ?-)) widths "+") "|") aligned)))
-    (propertize (string-join (nreverse aligned) "\n") 'face 'fixed-pitch
-                'google-colab-table (+ 1 (* 3 (length widths)) (apply #'+ widths)))))
-
-(defun google-colab--table-continuation-p (fragment next terminal-width)
-  "Return non-nil if NEXT looks like a Rich wrap after FRAGMENT.
-TERMINAL-WIDTH is the padded width of the table's separator line."
-  (and (> terminal-width 0)
-       (= (string-width next) terminal-width)
-       (string-match-p "[ \t]\\{2,\\}$" next)
-       (= (length (google-colab--table-cells next)) 1)
-       (string-match "[^ \t]+" next)
-       (> (+ (string-width (match-string 0 next)) (string-width (string-trim-right fragment)))
-          terminal-width)))
-
-(defun google-colab--format-tables (output)
-  "Align tables serialized by the Colab CLI within OUTPUT."
-  (let ((rule "^---\\(?:|---\\)+[ \t]*$"))
-    (if (not (string-match-p rule output))
-        output
-      (let ((lines (split-string output "\n")) formatted)
-        (while lines
-          (let ((line (pop lines)))
-            (if (and (car lines) (string-match-p rule (car lines)))
-                (let* ((separator (pop lines))
-                       (columns (length (split-string separator "|")))
-                       (terminal-width (string-width separator))
-                       (rows (list (google-colab--table-cells line)))
-                       (raw (list separator line)))
-                  (while (and (car lines) (> (length (google-colab--table-cells (car lines))) 1)
-                              (not (and (cadr lines) (string-match-p rule (cadr lines)))))
-                    (let* ((fragment (car lines))
-                           (row (string-trim fragment))
-                           (cells (google-colab--table-cells row)))
-                      (push (pop lines) raw)
-                      ;; Rich may wrap a logical row before its final columns.
-                      (while (and (car lines) (not (string-blank-p (car lines)))
-                                  (not (and (cadr lines) (string-match-p rule (cadr lines))))
-                                  (or (< (length cells) columns)
-                                      (google-colab--table-continuation-p fragment (car lines) terminal-width)))
-                        (setq fragment (car lines)
-                              row (concat row " " (string-trim fragment))
-                              cells (google-colab--table-cells row))
-                        (push (pop lines) raw))
-                      (push cells rows)))
-                  (push (if (seq-every-p (lambda (row) (= (length row) columns)) rows)
-                            (google-colab--format-table (nreverse rows))
-                          (string-join (nreverse raw) "\n"))
-                        formatted))
-              (push line formatted))))
-        (string-join (nreverse formatted) "\n")))))
-
-(defun google-colab--table-line-view (line left width character-pixels)
-  "Show WIDTH columns of a table LINE, starting at LEFT display columns.
-Use CHARACTER-PIXELS to align the visible separators on graphical frames."
-  (let* ((table-width (get-text-property 0 'google-colab-table line))
-         (total (if (integerp table-width) table-width (string-width line)))
-         (start (min left (max 0 (- total width))))
-         (visible (copy-sequence (truncate-string-to-width line (min total (+ start width)) start ?\s))))
-    (put-text-property 0 (length visible) 'face (get-text-property 0 'face line) visible)
-    (when character-pixels
-      (let ((pos 0))
-        (while (string-match " +|" visible pos)
-          (let* ((padding (match-beginning 0))
-                 (edge (1- (match-end 0)))
-                 (pixels (* character-pixels (string-width (substring visible 0 edge)))))
-            (put-text-property padding edge 'display `(space :align-to (+ left (,pixels))) visible)
-            (setq pos (1+ edge))))))
-    visible))
-
-(defun google-colab--output-at (position)
-  "Return the inline output overlay and string index at mouse POSITION."
-  (when-let* ((hit (posn-string position))
-              (overlay (get-text-property (cdr hit) 'google-colab-output-overlay (car hit))))
-    (and (overlay-buffer overlay) (cons overlay (cdr hit)))))
-
-(defun google-colab--output-selection-at (position)
-  "Return the closest inline output string boundary at mouse POSITION."
-  (when-let ((hit (google-colab--output-at position)))
-    (let ((x (car (posn-object-x-y position)))
-          (width (car (posn-object-width-height position))))
-      (when (and x width (> (* 2 x) width))
-        (cl-incf (cdr hit))))
-    hit))
-
-(defun google-colab--select-output (event)
-  "Select inline result text by dragging from mouse EVENT."
-  (interactive "e")
-  (pcase (google-colab--output-selection-at (event-start event))
-    (`(,overlay . ,start)
-     (let* ((display (overlay-get overlay 'after-string))
-            (limit (overlay-get overlay 'google-colab-output-text-end))
-            (end start)
-            highlighted
-            done)
-       (when (< start limit)
-         (unwind-protect
-             (track-mouse
-               (while (not done)
-                 (let* ((input (read-event))
-                        (release (eq (event-basic-type input) 'mouse-1)))
-                   (if (or (mouse-movement-p input) release)
-                       (pcase (google-colab--output-selection-at (event-end input))
-                         (`(,target . ,index)
-                          (when (and (eq target overlay) (/= end (min limit index)))
-                            (setq end (min limit index)
-                                  highlighted (copy-sequence display))
-                            (add-face-text-property (min start end) (max start end) 'region nil highlighted)
-                            (overlay-put overlay 'after-string highlighted))))
-                     (push input unread-command-events))
-                   (setq done (or release (not (mouse-movement-p input)))))))
-           (when (and highlighted (eq highlighted (overlay-get overlay 'after-string)))
-             (overlay-put overlay 'after-string display)))
-         (when (and (overlay-buffer overlay) (/= start end))
-           (overlay-put overlay 'after-string highlighted)
-           (let ((selection (substring-no-properties display (min start end) (max start end)))
-                 (map (make-sparse-keymap)))
-             (keymap-set map "M-w" (lambda () (interactive) (kill-new selection) (message "Copied Colab output")))
-             (set-transient-map map nil
-                                (lambda ()
-                                  (when (eq highlighted (overlay-get overlay 'after-string))
-                                    (overlay-put overlay 'after-string display)))))))))))
-
-(defun google-colab--plot-at-p (position)
-  "Return non-nil if mouse POSITION is over an inline plot or its hint."
-  (when-let ((hit (posn-string position)))
-    (get-text-property (cdr hit) 'google-colab-plot-image (car hit))))
-
-(defun google-colab--plot-scrolls-p (overlay axis)
-  "Return non-nil if the plot on OVERLAY can scroll along AXIS."
-  (let ((size (overlay-get overlay 'google-colab-output-plot-size))
-        (view (overlay-get overlay 'google-colab-output-plot-view)))
-    (when (and (overlay-get overlay 'google-colab-output-plot) size view)
-      (if (eq axis 'vertical) (> (cdr size) (cdr view)) (> (car size) (car view))))))
-
-(defun google-colab--set-plot-offset (overlay x y)
-  "Set the plot offset on OVERLAY to X and Y, within its image bounds."
-  (let* ((size (overlay-get overlay 'google-colab-output-plot-size))
-         (view (overlay-get overlay 'google-colab-output-plot-view))
-         (offset (cons (max 0 (min x (- (car size) (car view))))
-                       (max 0 (min y (- (cdr size) (cdr view)))))))
-    (unless (equal offset (overlay-get overlay 'google-colab-output-plot-offset))
-      (overlay-put overlay 'google-colab-output-plot-offset offset)
-      t)))
-
-(defun google-colab--scroll-plot (overlay dx dy)
-  "Pan the plot on OVERLAY by DX and DY pixels."
-  (let ((offset (overlay-get overlay 'google-colab-output-plot-offset)))
-    (when (google-colab--set-plot-offset overlay (+ (car offset) dx) (+ (cdr offset) dy))
-      (google-colab--show-output-lines overlay (overlay-get overlay 'google-colab-output-first)))))
-
-(defun google-colab--plot-line-view (line overlay)
-  "Show the visible slice of a plot LINE on OVERLAY."
-  (let* ((image (get-text-property 0 'google-colab-plot-image line))
-         (view (overlay-get overlay 'google-colab-output-plot-view))
-         (offset (overlay-get overlay 'google-colab-output-plot-offset))
-         (display (if (and view (not (equal view (overlay-get overlay 'google-colab-output-plot-size))))
-                      `((slice ,(car offset) ,(cdr offset) ,(car view) ,(cdr view)) ,image)
-                    image))
-         (text (copy-sequence line)))
-    (put-text-property 0 (length text) 'display display text)
-    text))
-
-(defun google-colab--refresh-output-visibility (overlay)
-  "Show OVERLAY's output only when its cell is visible."
-  (when-let* ((position (overlay-start overlay))
-              (display (or (overlay-get overlay 'google-colab-output-display)
-                           (overlay-get overlay 'after-string))))
-    (overlay-put overlay 'google-colab-output-display display)
-    (overlay-put overlay 'after-string
-                 (unless (seq-some (lambda (fold)
-                                     (and (memq (overlay-get fold 'invisible) '(google-colab-section google-colab-code-cell))
-                                          (<= position (overlay-end fold))))
-                                   (overlays-at (max (point-min) (1- position))))
-                   display))))
-
-(defun google-colab--refresh-output-range (start end)
-  "Update visibility of inline outputs from START through END."
-  (save-restriction
-    (widen)
-    (dolist (overlay (overlays-in start (min (point-max) (1+ end))))
-      (when (overlay-get overlay 'google-colab-output)
-        (google-colab--refresh-output-visibility overlay)))))
-
-(defun google-colab--set-output-display (overlay text &optional footer)
-  "Display TEXT and optional FOOTER with margins on the inline output OVERLAY."
-  (let* ((prefix (concat (propertize " " 'cursor t) "\n\n"))
-         (limit (+ (length prefix) (length text)))
-         (long (or (> (length (overlay-get overlay 'google-colab-output-lines)) google-colab--output-visible-lines)
-                   (google-colab--plot-scrolls-p overlay 'vertical)))
-         (display (concat prefix text footer (when (overlay-get overlay 'google-colab-output-at-end) "\n"))))
-    (add-text-properties (length prefix) (+ limit (length footer))
-                         (list 'keymap (if long google-colab--long-output-map google-colab--output-map)
-                               'google-colab-output-overlay overlay
-                               'help-echo "Drag to select, then M-w to copy.")
-                         display)
-    (overlay-put overlay 'google-colab-output-text-end limit)
-    (overlay-put overlay 'google-colab-output-display display)
-    (google-colab--refresh-output-visibility overlay)))
-
-(defun google-colab--scroll-output (event lines)
-  "Scroll the inline result at mouse EVENT by LINES."
-  (let* ((position (event-start event))
-         (overlay (car (google-colab--output-at position)))
-         (output (and overlay (overlay-get overlay 'google-colab-output-lines))))
-    (when output
-      (if (and (google-colab--plot-at-p position) (google-colab--plot-scrolls-p overlay 'vertical))
-          (google-colab--scroll-plot overlay 0 (* lines (frame-char-height (window-frame (posn-window position)))))
-        (let* ((first (overlay-get overlay 'google-colab-output-first))
-               (next (max 0 (min (+ first lines) (- (length output) google-colab--output-visible-lines)))))
-          (unless (= first next)
-            (google-colab--show-output-lines overlay next)))))))
-
-(defun google-colab--scroll-table (event columns)
-  "Scroll the inline table or plot at mouse EVENT horizontally by COLUMNS."
-  (let* ((position (event-start event))
-         (overlay (car (google-colab--output-at position)))
-         (total (and overlay (overlay-get overlay 'google-colab-output-table-total))))
-    (cond
-     ((and overlay (google-colab--plot-at-p position) (google-colab--plot-scrolls-p overlay 'horizontal))
-      (google-colab--scroll-plot overlay (* columns (frame-char-width (window-frame (posn-window position)))) 0))
-     (total
-      (let* ((width (overlay-get overlay 'google-colab-output-table-width))
-             (left (overlay-get overlay 'google-colab-output-left))
-             (next (max 0 (min (+ left columns) (- total width)))))
-        (unless (= left next)
-          (overlay-put overlay 'google-colab-output-left next)
-          (google-colab--show-output-lines overlay (overlay-get overlay 'google-colab-output-first)))))
-     (t (mwheel-scroll event)))))
-
-(defvar-keymap google-colab--output-map
-  "<down-mouse-1>" #'google-colab--select-output
-  "<wheel-left>" (lambda (event) (interactive "e") (google-colab--scroll-table event -12))
-  "<wheel-right>" (lambda (event) (interactive "e") (google-colab--scroll-table event 12))
-  "<mouse-6>" (lambda (event) (interactive "e") (google-colab--scroll-table event -12))
-  "<mouse-7>" (lambda (event) (interactive "e") (google-colab--scroll-table event 12)))
-
-(defvar-keymap google-colab--long-output-map
-  :parent google-colab--output-map
-  "S-<wheel-up>" (lambda (event) (interactive "e") (google-colab--scroll-output event -3))
-  "S-<wheel-down>" (lambda (event) (interactive "e") (google-colab--scroll-output event 3))
-  "S-<mouse-4>" (lambda (event) (interactive "e") (google-colab--scroll-output event -3))
-  "S-<mouse-5>" (lambda (event) (interactive "e") (google-colab--scroll-output event 3)))
-
-(defun google-colab--show-output-lines (overlay first)
-  "Display a page of output on OVERLAY starting at line index FIRST."
-  (let* ((lines (overlay-get overlay 'google-colab-output-lines))
-         (end (min (length lines) (+ first google-colab--output-visible-lines)))
-         (width (overlay-get overlay 'google-colab-output-table-width))
-         (total (overlay-get overlay 'google-colab-output-table-total))
-         (left (overlay-get overlay 'google-colab-output-left))
-         (pixels (overlay-get overlay 'google-colab-output-table-pixels))
-         (page (seq-subseq lines first end))
-         (plot (seq-some (lambda (line) (get-text-property 0 'google-colab-plot-image line)) page))
-         (text (mapconcat (lambda (line)
-                            (cond ((get-text-property 0 'google-colab-plot-image line)
-                                   (google-colab--plot-line-view line overlay))
-                                  ((get-text-property 0 'google-colab-table line)
-                                   (google-colab--table-line-view line left width pixels))
-                                  (t line)))
-                          page "\n"))
-         (plot-hint (when plot
-                      (let ((controls (delq nil (list (when (google-colab--plot-scrolls-p overlay 'vertical) "Shift+wheel")
-                                                     (when (google-colab--plot-scrolls-p overlay 'horizontal) "Scroll sideways")))))
-                        (when controls
-                          (propertize (concat "Plot · " (string-join controls " · ")) 'google-colab-plot-image plot)))))
-         (labels (delq nil (list (when (> (length lines) google-colab--output-visible-lines)
-                                  (format "Lines %d–%d of %d · Shift+wheel" (1+ first) end (length lines)))
-                                (when (and total (> total width))
-                                  (format "Columns %d–%d of %d · Scroll sideways" (1+ left) (+ left width) total))
-                                plot-hint))))
-    (overlay-put overlay 'google-colab-output-first first)
-    (if labels
-        (google-colab--set-output-display
-         overlay text (propertize (concat "\n" (string-join labels " · ") "\n") 'face '(shadow google-colab-output-face)))
-      (google-colab--set-output-display overlay (concat text "\n")))))
-
-(defun google-colab--table-window-width (window)
-  "Return the number of table columns that fit in WINDOW."
-  (with-selected-window window
-    (let* ((body (window-body-width window t))
-           (gutter (if display-line-numbers (line-number-display-width 'pixels) 0))
-           (column (window-font-width window 'fixed-pitch)))
-      (max 1 (min (window-max-chars-per-line window 'fixed-pitch) (/ (1- (- body gutter)) column))))))
-
-(defun google-colab--table-window (buffer)
-  "Return the narrowest window showing BUFFER, or nil."
-  (car (seq-sort-by #'google-colab--table-window-width #'< (get-buffer-window-list buffer nil t))))
-
-(defun google-colab--set-table-window (overlay window)
-  "Update the table viewport for OVERLAY to fit WINDOW.
-Return non-nil when the display dimensions change."
-  (let* ((font-window (or window (selected-window)))
-         (width (if window (google-colab--table-window-width window) 80))
-         (pixels (when (display-graphic-p (window-frame font-window))
-                   (window-font-width font-window 'fixed-pitch))))
-    (unless (and (equal width (overlay-get overlay 'google-colab-output-table-width))
-                 (equal pixels (overlay-get overlay 'google-colab-output-table-pixels)))
-      (overlay-put overlay 'google-colab-output-table-width width)
-      (overlay-put overlay 'google-colab-output-table-pixels pixels)
-      (overlay-put overlay 'google-colab-output-left
-                   (min (or (overlay-get overlay 'google-colab-output-left) 0)
-                        (max 0 (- (overlay-get overlay 'google-colab-output-table-total) width))))
-      t)))
-
-(defun google-colab--plot-window-width (window)
-  "Return the horizontal space for a plot in WINDOW, in pixels."
-  (with-selected-window window
-    (- (window-body-width window t) (if display-line-numbers (line-number-display-width 'pixels) 0) 1)))
-
-(defun google-colab--plot-window-height (window)
-  "Return the vertical space for a plot in WINDOW, in pixels."
-  (- (window-body-height window t) (* 4 (frame-char-height (window-frame window)))))
-
-(defun google-colab--set-plot-window (overlay windows)
-  "Fit the plot on OVERLAY to the available space in WINDOWS.
-Return non-nil when the crop changes."
-  (let* ((image (overlay-get overlay 'google-colab-output-plot))
-         (windows (seq-filter (lambda (window) (display-images-p (window-frame window)))
-                              (or windows (list (selected-window)))))
-         (size (and image windows (image-size image t (window-frame (car windows)))))
-         (view (when size
-                 (cons (max 1 (min (car size) (apply #'min (mapcar #'google-colab--plot-window-width windows))))
-                       (max 1 (min (cdr size) (apply #'min (mapcar #'google-colab--plot-window-height windows))))))))
-    (unless (and (equal size (overlay-get overlay 'google-colab-output-plot-size))
-                 (equal view (overlay-get overlay 'google-colab-output-plot-view)))
-      (overlay-put overlay 'google-colab-output-plot-size size)
-      (overlay-put overlay 'google-colab-output-plot-view view)
-      (when view
-        (let ((offset (overlay-get overlay 'google-colab-output-plot-offset)))
-          (google-colab--set-plot-offset overlay (car offset) (cdr offset))))
-      t)))
-
-(defun google-colab--resize-output (window)
-  "Fit inline tables and plots to the windows showing the buffer of WINDOW."
-  (with-current-buffer (window-buffer window)
-    (save-restriction
-      (widen)
-      (let ((narrowest (google-colab--table-window (current-buffer)))
-            (windows (get-buffer-window-list (current-buffer) nil t)))
-        (dolist (overlay (overlays-in (point-min) (point-max)))
-          (let ((table-changed (and (overlay-get overlay 'google-colab-output-table-total)
-                                    (google-colab--set-table-window overlay narrowest)))
-                (plot-changed (and (overlay-get overlay 'google-colab-output-plot)
-                                   (google-colab--set-plot-window overlay windows))))
-            (when (or table-changed plot-changed)
-              (google-colab--show-output-lines overlay (overlay-get overlay 'google-colab-output-first)))))))))
-
-(defun google-colab--render-output (overlay text)
-  "Render TEXT on OVERLAY, with scrolling for long results, tables and plots."
-  (let* ((lines (split-string (string-remove-suffix "\n" text) "\n"))
-         (table-lines (seq-filter (lambda (line) (get-text-property 0 'google-colab-table line)) lines))
-         (plot (seq-some (lambda (line) (get-text-property 0 'google-colab-plot-image line)) lines)))
-    (overlay-put overlay 'google-colab-output-table-total nil)
-    (overlay-put overlay 'google-colab-output-plot plot)
-    (when (or table-lines plot)
-      (with-current-buffer (overlay-buffer overlay)
-        (when table-lines
-          (overlay-put overlay 'google-colab-output-table-total (apply #'max (mapcar #'string-width table-lines)))
-          (overlay-put overlay 'google-colab-output-left 0)
-          (google-colab--set-table-window overlay (google-colab--table-window (current-buffer))))
-        (when plot
-          (overlay-put overlay 'google-colab-output-plot-offset '(0 . 0))
-          (google-colab--set-plot-window overlay (get-buffer-window-list (current-buffer) nil t)))
-        (add-hook 'window-size-change-functions #'google-colab--resize-output nil t)))
-    (if (or table-lines plot (> (length lines) google-colab--output-visible-lines))
-        (progn
-          (overlay-put overlay 'google-colab-output-lines (vconcat lines))
-          (google-colab--show-output-lines overlay 0))
-      (overlay-put overlay 'google-colab-output-lines nil)
-      (google-colab--set-output-display overlay text))))
-
-(defun google-colab--show-output (output plot location)
-  "Display OUTPUT and the image from PLOT at LOCATION."
-  (when-let ((source (marker-buffer location)))
-    (let* ((output (google-colab--format-tables (string-trim output "\n+" "\n+")))
-           (image (when (> (file-attribute-size (file-attributes plot)) 0)
-                    (with-temp-buffer
-                      (set-buffer-multibyte nil)
-                      (insert-file-contents-literally plot)
-                      (create-image (buffer-string) nil t))))
-           (text (concat (unless (string-blank-p output) (concat output "\n"))
-                         (when image (concat (propertize "[Colab plot]" 'google-colab-plot-image image) "\n")))))
-      (with-current-buffer source
-        (save-restriction
-          (widen)
-          (save-excursion
-            (goto-char (google-colab--clear-result-at location))
-            (unless (string-empty-p text)
-              (add-face-text-property 0 (length text) 'google-colab-output-face t text)
-              (let ((overlay (make-overlay (point) (point) nil t t)))
-                (overlay-put overlay 'google-colab-output t)
-                (overlay-put overlay 'google-colab-output-at-end (eobp))
-                (google-colab--render-output overlay text)))))))))
 
 (defun google-colab--filter (process chunk)
   "Collect output CHUNK from PROCESS."
@@ -1988,20 +1534,29 @@ When CELL is non-nil, START identifies a whole cell."
     (user-error "There is no Colab code to run"))
   (list code (copy-marker start t) (copy-marker end) cell nil nil nil))
 
-(defun google-colab--reset-batch-status (pending)
-  "Reset the cell statuses of the batch starting at PENDING."
+(defun google-colab--reset-batch-display (pending &optional waiting)
+  "Clear old cell statuses and outputs for the batch starting at PENDING.
+With WAITING, preserve active cells and keep the reset scheduled for startup."
   (when-let ((count (nth 6 (car pending))))
-    (setf (nth 6 (car pending)) nil)
+    (unless waiting
+      (setf (nth 6 (car pending)) nil))
     (dotimes (_ count)
-      (when-let* ((badge (nth 4 (pop pending)))
-                  ((overlay-get badge 'google-colab-cell-state)))
-        (google-colab--set-cell-status badge nil)))))
+      (let* ((entry (pop pending))
+             (badge (nth 4 entry))
+             (heading (car (nth 5 entry))))
+        (when (and badge (not (and waiting (eq (overlay-get badge 'google-colab-cell-state) 'running))))
+          (google-colab--set-cell-status badge nil (and heading (overlay-start heading)))
+          (when-let ((buffer (marker-buffer (nth 1 entry))))
+            (with-current-buffer buffer
+              (save-restriction
+                (widen)
+                (google-colab--clear-cell-output (nth 1 entry) (nth 2 entry))))))))))
 
 (defun google-colab--discard-queue (session &optional running)
   "Discard waiting runs for SESSION and update their indicators.
 When RUNNING is non-nil, keep the active run registered until it finishes."
   (dolist (entry (gethash session google-colab--queues))
-    (google-colab--change-cell-queued (nth 4 entry) -1)
+    (google-colab--change-entry-queued entry -1)
     (google-colab--set-section-running (car (nth 5 entry)) nil))
   (if running
       (puthash session nil google-colab--queues)
@@ -2147,7 +1702,7 @@ PACKAGES-READY is the source directory and package list just sent to the kernel.
     (if (null pending)
         (remhash session google-colab--queues)
       (condition-case err
-          (pcase-let ((`(,code ,start ,end ,cell ,indicator . ,extras) (car pending)))
+          (pcase-let ((`(,code ,start ,end ,cell ,_ . ,extras) (car pending)))
             (unless (marker-buffer start)
               (user-error "The queued Colab source buffer was closed"))
             (with-current-buffer (marker-buffer start)
@@ -2171,12 +1726,12 @@ PACKAGES-READY is the source directory and package list just sent to the kernel.
                                                  root (buffer-substring-no-properties start stop)))
                                               (copy-sequence google-colab-local-packages))))
                            (section-run (car extras)))
-                      (google-colab--reset-batch-status pending)
                       (google-colab--set-section-running (car section-run) t)
+                      (google-colab--reset-batch-display pending)
                       (when (or (equal packages-ready (cons root packages))
                                 (not (google-colab--prepare-local-packages session root packages)))
                         (puthash session (cdr pending) google-colab--queues)
-                        (google-colab--change-cell-queued indicator -1)
+                        (google-colab--change-entry-queued (car pending) -1)
                         (google-colab--send-code code start stop cell section-run))))))))
         ((error quit)
          (google-colab--discard-queue session)
@@ -2196,28 +1751,38 @@ PACKAGES-READY is the source directory and package list just sent to the kernel.
         (user-error "A Colab interrupt is already pending")))
     (dolist (entry entries)
       (when (nth 3 entry)
-        (let ((overlay (google-colab--cell-status-overlay (nth 1 entry) session)))
-          (setf (nth 4 entry) overlay)
-          (google-colab--change-cell-queued overlay 1))))
+        (setf (nth 4 entry) (google-colab--cell-status-overlay (nth 1 entry) session)))
+      (google-colab--change-entry-queued entry 1))
     (let ((queue (if idle entries (nconc pending entries))))
       (puthash session queue google-colab--queues)
       (if idle
           (google-colab--run-next session)
+        (google-colab--reset-batch-display entries t)
         (force-mode-line-update t)
         (message "Colab queued runs: %d (%s)" (length queue) session)))))
 
-(defun google-colab--run-focused-cell (bounds folded-end)
-  "Run the cell at BOUNDS, or its folded section through FOLDED-END."
-  (unless (and folded-end (google-colab--run-cells (cdr bounds) folded-end (car bounds)))
+(defun google-colab--section-run-end (bounds)
+  "Return the end of the folded or previewed section at BOUNDS."
+  (when-let* ((heading (google-colab--section-heading bounds))
+              ((or (google-colab--section-fold-at (nth 2 heading))
+                   (google-colab--section-preview-at (car bounds)))))
+    (let ((next (seq-find (lambda (entry)
+                            (and (> (car entry) (car bounds)) (<= (nth 1 entry) (car heading))))
+                          (google-colab--sections))))
+      (or (car next) (point-max)))))
+
+(defun google-colab--run-focused-cell (bounds section-end)
+  "Run the cell at BOUNDS, or its section through SECTION-END."
+  (unless (and section-end (google-colab--run-cells (cdr bounds) section-end (car bounds)))
     (let ((cell (if (google-colab--section-heading bounds) 'text t)))
       (google-colab--enqueue
        (list (google-colab--queue-entry (google-colab--cell-code bounds t) (car bounds) (cdr bounds) cell))))))
 
 (defun google-colab-run-cell ()
-  "Run the focused # %% cell or queue all code cells in its folded section."
+  "Run the focused cell, or queue code from a folded or previewed section."
   (interactive)
   (let ((bounds (google-colab--cell-bounds)))
-    (google-colab--run-focused-cell bounds (google-colab--folded-section-end (google-colab--section-heading bounds)))))
+    (google-colab--run-focused-cell bounds (google-colab--section-run-end bounds))))
 
 (defun google-colab-run-selection ()
   "Run or queue the active selection on Colab."
@@ -2232,24 +1797,24 @@ PACKAGES-READY is the source directory and package list just sent to the kernel.
   (if (use-region-p) (google-colab-run-selection) (google-colab-run-cell)))
 
 (defun google-colab-run-cell-and-next ()
-  "Run the current cell or folded section and move past it, if possible."
+  "Run the current cell or section and move past it, if possible."
   (interactive)
   (let* ((bounds (google-colab--cell-bounds))
-         (folded-end (google-colab--folded-section-end (google-colab--section-heading bounds)))
-         (next (or folded-end (cdr bounds))))
-    (google-colab--run-focused-cell bounds folded-end)
+         (section-end (google-colab--section-run-end bounds))
+         (next (or section-end (cdr bounds))))
+    (google-colab--run-focused-cell bounds section-end)
     (when (< next (point-max))
       (deactivate-mark)
       (goto-char next))))
 
 (defun google-colab-run-cell-and-insert ()
-  "Run the focused cell or folded section and insert a new cell below it."
+  "Run the focused cell or section and insert a new cell below it."
   (interactive)
   (barf-if-buffer-read-only)
   (let* ((bounds (google-colab--cell-bounds))
-         (folded-end (google-colab--folded-section-end (google-colab--section-heading bounds))))
-    (google-colab--run-focused-cell bounds folded-end)
-    (google-colab--insert-cell-at (or folded-end (cdr bounds)) "")))
+         (section-end (google-colab--section-run-end bounds)))
+    (google-colab--run-focused-cell bounds section-end)
+    (google-colab--insert-cell-at (or section-end (cdr bounds)) "")))
 
 (defun google-colab--enclosing-fold (position)
   "Return the outermost section fold covering POSITION."
