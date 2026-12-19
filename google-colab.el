@@ -700,6 +700,16 @@ Use the interface specified by `google-colab-section-picker'."
       (user-error "No parent Colab section"))
     (google-colab--goto-section (nth 2 target) (car target))))
 
+(defun google-colab-up-element ()
+  "Go to the current cell's separator, or up a section from the separator."
+  (interactive)
+  (let ((start (google-colab--cell-start)))
+    (unless (save-excursion (goto-char start) (looking-at-p google-colab--cell-marker))
+      (user-error "No Colab cell separator at point"))
+    (if (= (line-beginning-position) start)
+        (google-colab-up-section)
+      (google-colab--goto-section nil start))))
+
 (defun google-colab-next-sibling-section ()
   "Go to the next visible cell or heading at the same level."
   (interactive)

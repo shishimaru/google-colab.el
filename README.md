@@ -284,6 +284,7 @@ Run these commands with `M-x` or bind them in `google-colab-mode-map`.
 | `google-colab-next-cell` | Move point to the next cell marker. |
 | `google-colab-previous-cell` | Move point to the start of the previous cell. |
 | `google-colab-imenu-section` | Jump to a section heading or named code cell. |
+| `google-colab-up-element` | Jump to the current cell separator. From the separator, jump to the parent section. |
 | `google-colab-up-section` | Jump to the enclosing section from a code cell, or to the parent from a section heading. |
 | `google-colab-next-sibling-section` | Move to the next visible cell or heading at the same level. |
 | `google-colab-previous-sibling-section` | Move to the previous visible cell or heading at the same level. |

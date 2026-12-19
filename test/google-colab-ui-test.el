@@ -672,6 +672,41 @@
           (should (= (point) (google-colab-test--line "## Design")))
           (should (invisible-p (google-colab-test--line "### hoge"))))))))
 
+(ert-deftest google-colab-test-up-element-visits-separator-then-parent ()
+  (dolist (view '(expanded folded preview))
+    (dolist (example '(("# Design notes" "## Design" "# Root")
+                       ("print(1)" "## Design" "# Root")
+                       ("print(2)" "# %% Named" "#### Child")
+                       ("print(3)" nil "#### Child")))
+      (let ((google-colab-test--notebook
+             (concat "print(0)\n# %% # Root\n# %% ## Design\n# Design notes\nprint(1)\n"
+                     "# %% #### Child\n# %% Named\nprint(2)\n# %%\nprint(3)\n")))
+        (google-colab-test--with-notebook
+          (dotimes (_ (pcase view ('folded 1) ('preview 2) (_ 0)))
+            (google-colab-test--tab "# Root"))
+          (pcase-let ((`(,body ,separator ,parent) example))
+            (let* ((line (google-colab-test--line body))
+                   (start (if separator (google-colab-test--line separator) (- line (length "# %%\n")))))
+              (goto-char (1+ line))
+              (call-interactively #'google-colab-up-element)
+              (should (= (point) start))
+              (should-not (invisible-p (point)))
+              (call-interactively #'google-colab-up-element)
+              (should (= (point) (google-colab-test--line parent)))
+              (should-not (invisible-p (point))))))))))
+
+(ert-deftest google-colab-test-up-element-handles-top-and-unmarked-preamble ()
+  (let ((google-colab-test--notebook "print(0)\n# %% # Root\n# %% ## Child\n# Notes\n"))
+    (google-colab-test--with-notebook
+      (should-error (google-colab-up-element) :type 'user-error)
+      (should (= (point) (point-min)))
+      (goto-char (google-colab-test--line "## Child"))
+      (end-of-line)
+      (google-colab-up-element)
+      (should (= (point) (google-colab-test--line "# Root")))
+      (should-error (google-colab-up-element) :type 'user-error)
+      (should (= (point) (google-colab-test--line "# Root"))))))
+
 (ert-deftest google-colab-test-shift-section-includes-descendants-in-every-view ()
   (dolist (view '(expanded folded preview))
     (dolist (key '("S-<left>" "S-<right>"))
