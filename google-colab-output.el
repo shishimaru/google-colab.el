@@ -189,6 +189,57 @@ Use CHARACTER-PIXELS to align the visible separators on graphical frames."
         (cl-incf (cdr hit))))
     hit))
 
+(defun google-colab--close-output-view ()
+  "Close the temporary Colab output buffer."
+  (interactive)
+  (quit-window t))
+
+(defvar-keymap google-colab-output-view-mode-map
+  "<escape>" #'google-colab--close-output-view
+  "q" #'google-colab--close-output-view)
+
+(define-derived-mode google-colab-output-view-mode special-mode "Colab Output"
+  "Read a full Colab cell result."
+  (setq-local truncate-lines t))
+
+(defun google-colab--insert-full-output (overlay)
+  "Insert the full result from OVERLAY into the current buffer."
+  (let ((snapshot (overlay-get overlay 'google-colab-output-snapshot))
+        (lines (overlay-get overlay 'google-colab-output-lines)))
+    (cond
+     (snapshot (insert (funcall snapshot)))
+     (lines
+      (seq-doseq (line lines)
+        (let ((start (point))
+              (image (get-text-property 0 'google-colab-plot-image line)))
+          (insert (substring-no-properties line))
+          (when (get-text-property 0 'google-colab-table line)
+            (put-text-property start (point) 'face 'fixed-pitch))
+          (when (and image (display-images-p))
+            (put-text-property start (point) 'display image)))
+        (insert "\n")))
+     (t
+      (let* ((display (overlay-get overlay 'google-colab-output-display))
+             (start (text-property-any 0 (length display) 'google-colab-output-overlay overlay display))
+             (end (overlay-get overlay 'google-colab-output-text-end)))
+        (when start
+          (insert (substring-no-properties display start end))))))))
+
+(defun google-colab--open-output-view (event)
+  "Open the full Colab result at mouse EVENT in a temporary buffer."
+  (interactive "e")
+  (let* ((position (event-start event))
+         (overlay (car (google-colab--output-at position))))
+    (when overlay
+      (select-window (posn-window position))
+      (let ((buffer (generate-new-buffer "*Colab Output*")))
+        (with-current-buffer buffer
+          (google-colab--insert-full-output overlay)
+          (goto-char (point-min))
+          (google-colab-output-view-mode)
+          (set-buffer-modified-p nil))
+        (pop-to-buffer buffer '(display-buffer-same-window))))))
+
 (defun google-colab--select-output (event)
   "Select inline result text by dragging from mouse EVENT."
   (interactive "e")
@@ -306,6 +357,9 @@ Use CHARACTER-PIXELS to align the visible separators on graphical frames."
          (limit (+ (length prefix) (length text)))
          (long (or (> (length (overlay-get overlay 'google-colab-output-lines)) google-colab--output-visible-lines)
                    (google-colab--plot-scrolls-p overlay 'vertical)))
+         (footer (concat footer
+                         (unless (string-suffix-p "\n" (or footer text)) "\n")
+                         (propertize "Double-click for full output\n" 'face '(shadow google-colab-output-face))))
          (display (concat prefix text footer
                           (when (overlay-get overlay 'google-colab-output-at-end)
                             (propertize "\n" 'face margin-face)))))
@@ -313,7 +367,7 @@ Use CHARACTER-PIXELS to align the visible separators on graphical frames."
     (add-text-properties (length prefix) (+ limit (length footer))
                          (list 'keymap (if long google-colab--long-output-map google-colab--output-map)
                                'google-colab-output-overlay overlay
-                               'help-echo "Drag to select, then M-w to copy.")
+                               'help-echo "Double-click for full output. Drag to select, then M-w to copy.")
                          display)
     (overlay-put overlay 'google-colab-output-text-end limit)
     (overlay-put overlay 'google-colab-output-display display)
@@ -351,6 +405,8 @@ Use CHARACTER-PIXELS to align the visible separators on graphical frames."
 
 (defvar-keymap google-colab--output-map
   "<down-mouse-1>" #'google-colab--select-output
+  "<double-down-mouse-1>" #'ignore
+  "<double-mouse-1>" #'google-colab--open-output-view
   "<wheel-left>" (lambda (event) (interactive "e") (google-colab--scroll-table event -12))
   "<wheel-right>" (lambda (event) (interactive "e") (google-colab--scroll-table event 12))
   "<mouse-6>" (lambda (event) (interactive "e") (google-colab--scroll-table event -12))
@@ -494,7 +550,8 @@ Return non-nil when the crop changes."
 
 (defun google-colab--show-output (output plot location &optional streaming)
   "Display OUTPUT and any PLOT at LOCATION.
-With STREAMING, display the newest text without formatting tables."
+With STREAMING, display the newest text without formatting tables.
+If STREAMING is a function, call it to capture the full streaming output."
   (when-let ((source (marker-buffer location)))
     (let* ((trimmed (string-trim output "\n+" "\n+"))
            (output (if streaming trimmed (google-colab--format-tables trimmed)))
@@ -514,6 +571,8 @@ With STREAMING, display the newest text without formatting tables."
               (add-face-text-property 0 (length text) 'google-colab-output-face t text)
               (let ((overlay (make-overlay (point) (point) nil t t)))
                 (overlay-put overlay 'google-colab-output t)
+                (when (functionp streaming)
+                  (overlay-put overlay 'google-colab-output-snapshot streaming))
                 (overlay-put overlay 'google-colab-output-at-end (eobp))
                 (google-colab--render-output overlay text)))))))))
 

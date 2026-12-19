@@ -1476,10 +1476,11 @@ With a numeric prefix argument, use LEVEL as the heading depth."
   (when-let* (((process-live-p process))
               (location (process-get process 'google-colab-location))
               ((marker-buffer location)))
-    (google-colab--show-output
-     (google-colab--strip-image-notice (google-colab--output process 32768)
-                                      (process-get process 'google-colab-plot))
-     nil location t)))
+    (let ((plot (process-get process 'google-colab-plot)))
+      (google-colab--show-output
+       (google-colab--strip-image-notice (google-colab--output process 32768) plot)
+       nil location
+       (lambda () (google-colab--strip-image-notice (google-colab--output process) plot))))))
 
 (defun google-colab--mode-line-sessions ()
   "Return the session names monitored by buffers with Colab mode enabled."

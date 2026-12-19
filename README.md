@@ -125,6 +125,8 @@ columns.
 Over a large plot, hold Shift while scrolling to see more of the plot vertically.
 Scroll sideways to see more of a wide plot.
 Drag across text in an inline result and press `M-w` to copy the selection.
+Double-click a result to open its full output in a temporary buffer.
+Press Escape to close it and return to the Python buffer.
 
 ## Sections
 
