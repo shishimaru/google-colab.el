@@ -68,7 +68,8 @@ Run the second cell before the third so that `sales` is defined in the runtime.
 
 Cell status indicators appear in the left fringe by default. They show `…`
 while queued or running, `✓` on success, `✗` on failure, and `■` after an
-interrupt. Hover over `…` to see if the cell is queued or running.
+interrupt. Each cell shows its own result. Hover over an
+indicator for details.
 Set `google-colab-cell-status-in-fringe` to `nil` to show the indicators
 beside the cell separator. Windows without a usable fringe show them inline.
 
@@ -127,48 +128,39 @@ Drag across text in an inline result and press `M-w` to copy the selection.
 
 ## Sections
 
-A bare `# %%` cell can define a section. The first nonblank line is the heading.
-Use `#` for a top-level section, `##` for a subsection, and more hashes for
-deeper levels. Add memo comments and blank lines below the heading. The memo
-stays visible when you fold the section. Titles at levels one through four
-use larger fonts. Deeper titles and memo text use the normal size. Named code
-cells use the title size one level below their enclosing section, or the
-top-level size before the first section. Cells containing Python code or Colab
-directives such as `# !pip install` are executable cells.
+Write the section title on the separator, such as `# %% # Setup`. Use `#`
+for a top-level section, `##` for a subsection, and more hashes for deeper
+levels. Put optional notes, Python code, or Colab directives directly below
+the heading. Titles use a size based on their level. A separator such as
+`# %% Load data` names a code cell.
 
 ```python
-# %%
-# Prepare data
+# %% # Prepare data
 # Use the Drive export for the latest training data.
 
-# %%
-## Training data
+# %% ## Training data
 
 # %% Load training data
 import pandas as pd
 
 train = pd.read_csv("training.csv")
 
-# %%
-### Validate training data
+# %% ### Validate training data
 
 # %% Count missing values
 print(train.isna().sum())
 
-# %%
-#### Column types
+# %% #### Column types
 
 # %% Show column types
 print(train.dtypes)
 
-# %%
-## Test data
+# %% ## Test data
 
 # %% Load test data
 test = pd.read_csv("test.csv")
 
-# %%
-# Compare datasets
+# %% # Compare datasets
 
 # %% Compare row counts
 print(len(train), len(test))
@@ -197,10 +189,11 @@ selects the section containing point by default. It uses
 built-in Emacs completion by default. If you have Helm installed, set
 `google-colab-section-picker` to `helm` to open a Helm results window.
 
-Use `M-x google-colab-toggle-section` to fold or unfold the current section,
+Use `M-x google-colab-toggle-section` to cycle the current section like Tab,
 or `M-x google-colab-toggle-all-sections` to toggle folding across the file.
-You can run a folded or previewed section from its heading and expand it to
-see cell outputs. In a fully expanded section, Run Cell runs the focused cell.
+Use `R` to run a section and its descendants in any fold view. The heading
+shows a running indicator for the batch, then displays the result of its own
+code or notes, if run. Run Cell executes only the focused cell.
 
 ## Keyboard shortcuts
 
@@ -215,17 +208,21 @@ Press `?` on the marker to show the speed keys in the minibuffer. Customize
 | Key | Action |
 | --- | --- |
 | `n` / `p` | Go to the next or previous visible cell. |
-| `f` | From a code cell, go to the next named code cell before the next heading, if any. Otherwise go to the next sibling section. |
-| `b` | From a code cell, go to its enclosing section. From a section, go to its previous sibling. |
+| `f` | Move to the next visible cell or heading at the same level. |
+| `b` | Move to the previous visible cell or heading at the same level. |
 | `u` | From a code cell, go to its enclosing section. From a section, go to its parent. |
-| `N` / `P` | Move the current cell down or up. Folded and previewed sections move as a unit. |
-| `d` | Delete the current cell or the whole folded or previewed section and save its source in the kill ring. |
-| `r` | Run the current cell and move to the next marker. From a section heading, move to the next marker without running the heading. |
+| `N` / `P`, Shift+Down / Shift+Up | Move code cells within their section, or move a whole section among its siblings. |
+| `d` | Delete the current cell or whole section in any fold view and save its source in the kill ring. |
+| `r` | Run only the focused cell and advance to the next cell in source order. |
+| `R` | Run the current section and all its descendants. |
 | `i` | Interrupt the current execution. |
 | `q` | Clear the current cell's inline output. |
 | Tab | Cycle a section through folded, separators and titles only, and fully open. From a code cell marker, toggle its body and output. |
-| Shift+Tab | Cycle all sections through folded, titles and separators only, and fully open. |
-| Shift+Left / Shift+Right | Promote or demote a section heading. Collapsed sections shift with their descendants. |
+| Shift+Tab | Cycle all sections through folded, titles and separators only, and fully open. In a file without sections, toggle all marked code cell bodies. |
+| Shift+Left / Shift+Right | Promote or demote the current section and its descendants in any fold view. |
+
+Sections without child cells skip the titles-only step. In a parent's
+titles-only view, Tab can expand a subsection on its own.
 
 Sections show nesting guides in the titles-only and fully expanded views.
 Guide indentation follows the number of hashes in each heading. The default
@@ -257,8 +254,8 @@ Bindings you add to `google-colab-mode-map` take precedence over speed keys.
 
 Use `M-x customize-group RET google-colab RET` to customize the mode, including
 the `google-colab-cell-separator-face` and `google-colab-output-face` faces.
-Separator backgrounds are brighter blue while running, green for success, and
-red for failure. Interrupted cells use the default separator background.
+Separator backgrounds are blue while running, green for success, and red for
+failure. Interrupted cells use the default separator background.
 Customize the corresponding faces in the `google-colab` group to change these
 colors.
 
@@ -270,13 +267,13 @@ Run these commands with `M-x` or bind them in `google-colab-mode-map`.
 
 | Command | Action |
 | --- | --- |
-| `google-colab-run-cell` | Run the current cell or queue descendant code from a folded or previewed section. |
+| `google-colab-run-cell` | Run only the focused cell and leave point in place. |
 | `google-colab-run-selection` | Run the active region. |
-| `google-colab-send-cell` | Run the active region if one is selected, or run the current cell. |
-| `google-colab-run-cell-and-next` | Run the current cell and move point to the next cell if there is one. |
-| `google-colab-run-cell-and-insert` | Run the current cell, insert a blank cell below it, and move point into the new cell. |
+| `google-colab-run-cell-and-next` | Run only the focused cell and advance to the next cell, like `r`. |
+| `google-colab-run-cell-and-insert` | Run only the focused cell, then insert a blank cell immediately after it. |
 | `google-colab-run-cells-before` | Run code cells and text-only sections above the current cell in order. |
 | `google-colab-run-cells-below` | Run code cells and text-only sections from the current cell onward. |
+| `google-colab-run-section` | Run the current or enclosing section and its descendants in any fold view. |
 | `google-colab-run-all-cells` | Run all nonempty code cells and text-only sections in the accessible part of the buffer in order. |
 | `google-colab-interrupt` | Interrupt the running cell and stop any queued cells. During Google Cloud sign-in, cancel the pending sign-in instead. |
 
@@ -288,17 +285,17 @@ Run these commands with `M-x` or bind them in `google-colab-mode-map`.
 | `google-colab-previous-cell` | Move point to the start of the previous cell. |
 | `google-colab-imenu-section` | Jump to a section heading or named code cell. |
 | `google-colab-up-section` | Jump to the enclosing section from a code cell, or to the parent from a section heading. |
-| `google-colab-next-sibling-section` | Jump to the next named code cell before the next heading, or to the next sibling section. |
-| `google-colab-previous-sibling-section` | Jump to the enclosing section from a code cell, or to the previous sibling from a section heading. |
-| `google-colab-toggle-section` | Fold or unfold the section at point, including its subsections. |
-| `google-colab-toggle-all-sections` | Cycle all sections through folded, titles and separators only, and fully open. |
-| `google-colab-promote-section` | Decrease the section level. |
-| `google-colab-demote-section` | Increase the section level. |
-| `google-colab-move-cell-next` | Move cells down, or move a folded or previewed section after its next sibling. |
-| `google-colab-move-cell-previous` | Move cells up, or move a folded or previewed section before its previous sibling. |
-| `google-colab-delete-cell` | Delete the current cell or the whole folded or previewed section and save its source in the kill ring. |
-| `google-colab-insert-code-cell` | Insert a blank code cell below the current cell or collapsed section. |
-| `google-colab-insert-text-cell` | Prompt for a title and insert a section cell below the current cell or collapsed section. Use a numeric prefix to choose the heading level. |
+| `google-colab-next-sibling-section` | Move to the next visible cell or heading at the same level. |
+| `google-colab-previous-sibling-section` | Move to the previous visible cell or heading at the same level. |
+| `google-colab-toggle-section` | Cycle a section or toggle a code cell body, like Tab. |
+| `google-colab-toggle-all-sections` | Cycle all sections or toggle all marked code cell bodies in a file without sections. |
+| `google-colab-promote-section` | Decrease the level of the section and its descendants. |
+| `google-colab-demote-section` | Increase the level of the section and its descendants. |
+| `google-colab-move-cell-next` | Move cells down within their section, or move a section after its next sibling. |
+| `google-colab-move-cell-previous` | Move cells up within their section, or move a section before its previous sibling. |
+| `google-colab-delete-cell` | Delete the current cell or the whole section at its heading and save its source in the kill ring. |
+| `google-colab-insert-code-cell` | Insert a blank code cell immediately after the focused cell. |
+| `google-colab-insert-section` | Insert a section immediately after the focused cell. Use a numeric prefix to choose the heading level. |
 | `google-colab-split-cell` | Insert a cell separator at point and move into the new cell. |
 | `google-colab-clear-cell-output` | Clear the inline result of the current cell. |
 | `google-colab-clear-output` | Clear all inline results in the current buffer. |

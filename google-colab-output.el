@@ -129,7 +129,11 @@ TERMINAL-WIDTH is the padded width of the table's separator line."
                        (terminal-width (string-width separator))
                        (rows (list (google-colab--table-cells line)))
                        (raw (list separator line)))
-                  (while (and (car lines) (> (length (google-colab--table-cells (car lines))) 1)
+                  (while (and (car lines)
+                              (or (> (length (google-colab--table-cells (car lines))) 1)
+                                  (and (cadr lines)
+                                       (>= (string-width (car lines)) terminal-width)
+                                       (string-match-p "^[ \t]*|[ \t]" (cadr lines))))
                               (not (and (cadr lines) (string-match-p rule (cadr lines)))))
                     (let* ((fragment (car lines))
                            (row (string-trim fragment))
@@ -284,13 +288,28 @@ Use CHARACTER-PIXELS to align the visible separators on graphical frames."
       (when (overlay-get overlay 'google-colab-output)
         (google-colab--refresh-output-visibility overlay)))))
 
+(defun google-colab--set-output-at-end (overlay at-end)
+  "Adjust OVERLAY's trailing margin when it moves to or from buffer end."
+  (unless (eq (overlay-get overlay 'google-colab-output-at-end) at-end)
+    (overlay-put overlay 'google-colab-output-at-end at-end)
+    (when-let ((display (or (overlay-get overlay 'google-colab-output-display)
+                            (overlay-get overlay 'after-string))))
+      (overlay-put overlay 'google-colab-output-display
+                   (if at-end
+                       (concat display (propertize "\n" 'face '(:inherit default :extend t)))
+                     (string-remove-suffix "\n" display))))))
+
 (defun google-colab--set-output-display (overlay text &optional footer)
   "Display TEXT and optional FOOTER with margins on the inline output OVERLAY."
-  (let* ((prefix (concat (propertize " " 'cursor t) "\n\n"))
+  (let* ((margin-face '(:inherit default :extend t))
+         (prefix (propertize " \n\n" 'face margin-face))
          (limit (+ (length prefix) (length text)))
          (long (or (> (length (overlay-get overlay 'google-colab-output-lines)) google-colab--output-visible-lines)
                    (google-colab--plot-scrolls-p overlay 'vertical)))
-         (display (concat prefix text footer (when (overlay-get overlay 'google-colab-output-at-end) "\n"))))
+         (display (concat prefix text footer
+                          (when (overlay-get overlay 'google-colab-output-at-end)
+                            (propertize "\n" 'face margin-face)))))
+    (put-text-property 0 1 'cursor t display)
     (add-text-properties (length prefix) (+ limit (length footer))
                          (list 'keymap (if long google-colab--long-output-map google-colab--output-map)
                                'google-colab-output-overlay overlay
