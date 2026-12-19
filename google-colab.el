@@ -137,6 +137,13 @@
 Use `google-colab-use-session' to set an override for the current buffer."
   :type '(choice (const :tag "Separate session per file" nil) string))
 
+(defcustom google-colab-execution-timeout nil
+  "Seconds Colab CLI can wait without output during execution.
+A nil value uses the CLI default.  Zero disables the timeout."
+  :type '(choice (const :tag "Use the Colab CLI default" nil)
+                 (const :tag "No timeout" 0)
+                 (number :tag "Seconds without output")))
+
 (defcustom google-colab-local-packages nil
   "Additional local Python files or package directories to load in Colab.
 Paths are relative to the current Python file.  Ordinary imports are
@@ -1645,10 +1652,13 @@ Call FINISH with the exit status and output."
     (user-error "Colab is not available in exec-path"))
   (let* ((session (google-colab--session-name))
          (name (google-colab--process-name session))
+         (timeout (and (equal command "exec") google-colab-execution-timeout))
          ;; Keep the CLI from wrapping table rows before Emacs can align them.
          (process-environment (if (equal command "exec")
                                   (cons "COLUMNS=1024" process-environment)
                                 process-environment)))
+    (when (and timeout (not (and (numberp timeout) (>= timeout 0))))
+      (user-error "`google-colab-execution-timeout' must be nil or a nonnegative number"))
     (when (equal command "stop")
       (let ((execution (get-process name)))
         (when (and execution (equal (process-get execution 'google-colab-command) "exec"))
@@ -1657,7 +1667,9 @@ Call FINISH with the exit status and output."
           (delete-process execution))))
     (google-colab--ensure-idle session command)
     (let ((process (make-process :name name :connection-type 'pipe :noquery t
-                                 :command (append (list "colab" command "-s" session) arguments)
+                                 :command (append (list "colab" command "-s" session)
+                                                  (when timeout (list "--timeout" (number-to-string timeout)))
+                                                  arguments)
                                  :filter #'google-colab--filter
                                  :sentinel (lambda (process _event)
                                              (when (memq (process-status process) '(exit signal))
@@ -1753,7 +1765,7 @@ Older Colab CLI versions can print these tracebacks and exit successfully."
 (defun google-colab--send-code (code start end &optional cell section-run)
   "Run CODE from START and show its result at END, then advance the queue.
 When CELL is non-nil, clear previous output and show a cell status icon.
-SECTION-RUN pairs the heading's status overlay with the last-cell flag."
+SECTION-RUN contains the heading overlay, last-cell flag and explicit-run flag."
   (let ((session (google-colab--session-name))
         (plot (make-temp-file (expand-file-name "emacs-colab-"
                                                (or (getenv "XDG_RUNTIME_DIR") temporary-file-directory))
@@ -1783,9 +1795,13 @@ SECTION-RUN pairs the heading's status overlay with the last-cell flag."
                          (google-colab--show-output (google-colab--strip-image-notice output plot) plot location)
                          (setq completed t))
                      (set-marker location nil)
-                     (when (and section-run (or (cdr section-run) failed cancelled (not completed)
+                     (when (and section-run (or (cadr section-run) failed cancelled (not completed)
                                                 (process-get process 'google-colab-queue-discarded)))
-                       (google-colab--set-section-running (car section-run) nil))
+                       (let ((heading (car section-run)))
+                         (when (and (caddr section-run) completed (not cancelled))
+                           (cond (failed (google-colab--set-cell-status heading 'failed))
+                                 ((cadr section-run) (google-colab--set-cell-status heading 'success))))
+                         (google-colab--set-section-running heading nil)))
                      (when (and completed (not cancelled)
                                 (or failed (not (gethash session google-colab--queues))))
                        (google-colab--notify-run-end session failed))
@@ -1805,6 +1821,7 @@ SECTION-RUN pairs the heading's status overlay with the last-cell flag."
         (progn
           (google-colab--clear-cell-output start end)
           (setq indicator (google-colab--cell-status-overlay start session))
+          (process-put process 'google-colab-cell-indicator indicator)
           (google-colab--set-cell-status indicator 'running))
       (google-colab--clear-result-at end))
     (process-send-string process code)
@@ -2184,14 +2201,14 @@ With SKIP-BLANK, leave blank cells out of the queue."
             (pop ranges))
           (let ((group (or section-start (when (and ranges (<= (caar ranges) position)) (caar ranges)))))
             (unless (eq group previous)
-              (when tail (setcdr tail t))
+              (when tail (setcar (cdr tail) t))
               (setq previous group
                     tail nil
                     heading (when group (google-colab--cell-status-overlay group session))))
             (when heading
-              (setq tail (cons heading nil))
+              (setq tail (list heading nil (and section-start t)))
               (setf (google-colab--entry-section-run entry) tail)))))
-      (when tail (setcdr tail t)))))
+      (when tail (setcar (cdr tail) t)))))
 
 (defun google-colab--run-cells (start end &optional section-start)
   "Run code cells and text-only sections between START and END in order.
@@ -2325,8 +2342,13 @@ When interrupting a cell, stop any queued cells."
          (lambda (status)
            (remhash session google-colab--pending-interrupts)
            (if (and (integerp status) (<= 200 status 299))
-               (when (process-live-p execution)
-                 (message "Colab acknowledged the interrupt. Waiting for the CLI to exit…")
+               (when (and (process-live-p execution)
+                          (eq (process-get execution 'google-colab-cancelled) 'interrupt))
+                 (google-colab--set-cell-status
+                  (process-get execution 'google-colab-cell-indicator) 'interrupted)
+                 (google-colab--set-section-running
+                  (process-get execution 'google-colab-section-heading) nil)
+                 (message "Colab interrupt acknowledged")
                  (run-at-time
                   3 nil
                   (lambda ()

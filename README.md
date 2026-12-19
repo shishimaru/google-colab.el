@@ -78,6 +78,14 @@ run commands. Each session runs its queue in submission order. An execution
 error, an interrupt, or a change to queued code stops the remaining runs for
 that session.
 
+Customize `google-colab-execution-timeout` to set how many seconds the CLI
+waits without output. The default `nil` follows the CLI setting. Use `0`
+to disable the timeout.
+
+```emacs-lisp
+(setq google-colab-execution-timeout 120)
+```
+
 ### Mode-line status
 
 The mode line shows the compute unit balance and hourly usage
@@ -194,8 +202,8 @@ built-in Emacs completion by default. If you have Helm installed, set
 Use `M-x google-colab-toggle-section` to cycle the current section like Tab,
 or `M-x google-colab-toggle-all-sections` to toggle folding across the file.
 Use `R` to run a section and its descendants in any fold view. The heading
-shows a running indicator for the batch, then displays the result of its own
-code or notes, if run. Run Cell executes only the focused cell.
+shows the batch's progress and its final success or failure. Run Cell
+executes only the focused cell.
 
 ## Keyboard shortcuts
 

@@ -32,6 +32,27 @@
     (should (google-colab--execution-error-p output)))
   (should-not (google-colab--execution-error-p "SyntaxError: example text printed by a successful cell")))
 
+(ert-deftest google-colab-test-execution-timeout-is-forwarded-only-to-exec ()
+  (let ((google-colab-session-name "timeout-test")
+        (process (make-pipe-process :name "colab-timeout-test" :noquery t))
+        (inhibit-message t)
+        command-line)
+    (unwind-protect
+        (cl-letf (((symbol-function 'executable-find) (lambda (&rest _) "/mock/colab"))
+                  ((symbol-function 'make-process)
+                   (lambda (&rest arguments)
+                     (setq command-line (plist-get arguments :command))
+                     process)))
+          (pcase-dolist (`(,timeout ,command ,expected)
+                         '((nil "exec" nil) (0 "exec" ("--timeout" "0"))
+                           (90.5 "exec" ("--timeout" "90.5")) (90 "new" nil)))
+            (let ((google-colab-execution-timeout timeout))
+              (google-colab--run command nil "Testing timeout" #'ignore)
+              (should (equal command-line (append (list "colab" command "-s" "timeout-test") expected)))))
+          (let ((google-colab-execution-timeout -1))
+            (should-error (google-colab--run "exec" nil "Testing timeout" #'ignore) :type 'user-error)))
+      (delete-process process))))
+
 (ert-deftest google-colab-test-streaming-coalesces-chunks-and-filters-cli-output ()
   (with-temp-buffer
     (insert "print('done')")
