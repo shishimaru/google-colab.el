@@ -461,6 +461,49 @@ Use CHARACTER-PIXELS to align the visible separators on graphical frames."
           (google-colab--show-output-lines overlay (overlay-get overlay 'google-colab-output-first)))))
      (t (mwheel-scroll event)))))
 
+(defun google-colab--scroll-stalled-output (lines)
+  "Advance LINES through an inline result at the top of the window."
+  (when (and (integerp lines) (> lines 0) (display-graphic-p))
+    (let ((start (save-excursion (goto-char (window-start)) (line-beginning-position)))
+          (next (save-excursion (goto-char (window-start)) (line-beginning-position 2))))
+      (when (and (< start next)
+                 (seq-some (lambda (overlay)
+                             (and (overlay-get overlay 'google-colab-output)
+                                  (overlay-get overlay 'after-string)
+                                  (< (overlay-start overlay) next)))
+                           (overlays-in start next)))
+        (let ((remaining (cdr (window-text-pixel-size nil start next nil nil nil t)))
+              (pixels (* lines (default-line-height))))
+          (if (< pixels remaining)
+              (progn
+                (set-window-start nil start t)
+                (set-window-vscroll nil (+ (window-vscroll nil t) pixels) t))
+            (set-window-start nil next t)
+            (set-window-vscroll nil 0 t)))
+        (when (< (point) next)
+          (goto-char next))
+        t))))
+
+(defun google-colab--wheel-scroll (event &optional arg)
+  "Run ordinary wheel EVENT with ARG, advancing past a stalled output."
+  (interactive (list last-input-event current-prefix-arg))
+  (let* ((scroll mwheel-scroll-up-function)
+         (mwheel-scroll-up-function
+          (lambda (&optional lines)
+            (let ((start (window-start))
+                  (offset (window-vscroll nil t)))
+              (unless (and (or (> offset 0) (save-excursion (goto-char start) (eolp)))
+                           (google-colab--scroll-stalled-output lines))
+                (funcall scroll lines)
+                (when (and (= start (window-start)) (= offset (window-vscroll nil t)))
+                  (google-colab--scroll-stalled-output lines)))))))
+    (mwheel-scroll event arg)))
+
+(put 'google-colab--wheel-scroll 'scroll-command t)
+
+(defvar-keymap google-colab--wheel-scroll-map
+  "<remap> <mwheel-scroll>" #'google-colab--wheel-scroll)
+
 (defvar-keymap google-colab--output-map
   "<down-mouse-1>" #'google-colab--select-output
   "<double-down-mouse-1>" #'ignore

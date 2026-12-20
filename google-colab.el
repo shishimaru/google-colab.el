@@ -2639,7 +2639,8 @@ Return `ignore' in a code cell body, and nil when no binding applies."
     (setq-local mode-line-misc-info (remove entry mode-line-misc-info))
     (when google-colab-mode
       (push (cons 'google-colab-mode
-                  (make-composed-keymap (list google-colab-mode-map google-colab-speed-key-map)))
+                  (make-composed-keymap (list google-colab-mode-map google-colab-speed-key-map
+                                              google-colab--wheel-scroll-map)))
             minor-mode-overriding-map-alist)
       (push entry mode-line-misc-info)
       (if google-colab--mode-line-timer
