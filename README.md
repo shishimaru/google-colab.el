@@ -398,6 +398,9 @@ the override for the current buffer and restores the file-specific session name.
 ### Google Drive
 
 Run `M-x google-colab-drivemount` and follow the authorization prompts in the Emacs terminal. The runtime mounts Drive at `/content/drive`.
+You can queue cells in the same session while Drive is mounting. They run in
+submission order after the mount succeeds. A failed or cancelled mount clears
+the waiting cells.
 
 ![Mounting Google Drive from the Emacs terminal](demo/drivemount.png)
 
@@ -414,10 +417,10 @@ and Cloud Storage.
 
 ![Emacs minibuffer waiting for the Google Cloud authorization code](demo/auth.png)
 
-Emacs reports the outcome in the echo area. Hover over the Colab mode line to
-check for `GCP auth: OK` before running cells that need Google Cloud credentials.
-If sign-in fails, the tooltip shows `GCP auth: Failed`. Press `C-g` at the
-prompt to cancel.
+Emacs reports the outcome in the echo area and the mode-line tooltip. You can
+queue cells in the same session while Colab confirms sign-in. They run in
+submission order after sign-in succeeds. A failed or cancelled sign-in clears
+the waiting cells. Press `C-g` at the authorization code prompt to cancel.
 
 ## License
 

@@ -2076,8 +2076,12 @@ PACKAGES-READY is the source directory and package list just sent to the kernel.
   (let* ((session (google-colab--session-name))
          (pending (gethash session google-colab--queues 'idle))
          (idle (eq pending 'idle))
-         (process (google-colab--execution)))
-    (if idle
+         (process (google-colab--execution))
+         (start-now (and idle
+                         (not (gethash session google-colab--pending-auth))
+                         (not (and (process-live-p process)
+                                   (equal (process-get process 'google-colab-command) "drivemount"))))))
+    (if start-now
         (google-colab--ensure-idle session)
       (when (or (gethash session google-colab--pending-interrupts)
                 (and process (process-get process 'google-colab-cancelled)))
@@ -2089,7 +2093,7 @@ PACKAGES-READY is the source directory and package list just sent to the kernel.
       (google-colab--change-entry-queued entry 1))
     (let ((queue (if idle entries (nconc pending entries))))
       (puthash session queue google-colab--queues)
-      (if idle
+      (if start-now
           (google-colab--run-next session)
         (google-colab--reset-batch-display entries t (when process (process-get process 'google-colab-location)))
         (force-mode-line-update t)
@@ -2682,16 +2686,52 @@ Clear the session's cell status badges after a successful shutdown."
   (interactive)
   (google-colab--session-command "stop" "Stopping Colab session…" "Colab session stopped"))
 
-(defun google-colab--terminal-command (command)
-  "Run interactive CLI COMMAND in a terminal for the current session."
+(defun google-colab--finish-queue-prerequisite (session success)
+  "Resume queued runs for SESSION on SUCCESS or discard them on failure."
+  (when (gethash session google-colab--queues)
+    (if success
+        (condition-case err
+            (google-colab--run-next session)
+          ((error quit) (message "Colab queue stopped: %s" (error-message-string err))))
+      (google-colab--discard-queue session)
+      (message "Colab queued runs cleared (%s)" session))))
+
+(defun google-colab--drive-mount-succeeded-p (process output-start)
+  "Check the Drive mount exit status and terminal output from OUTPUT-START."
+  (and (eq (process-status process) 'exit)
+       (zerop (process-exit-status process))
+       (marker-buffer output-start)
+       ;; The CLI can exit zero after a kernel error.
+       (with-current-buffer (marker-buffer output-start)
+         (save-excursion
+           (goto-char output-start)
+           (re-search-forward
+            "^\\(?:Mounted at /content/drive$\\|Drive already mounted at /content/drive;\\)" nil t)))))
+
+;;;###autoload
+(defun google-colab-drivemount ()
+  "Mount Google Drive at /content/drive in the current Colab session.
+Follow the authorization prompts in the terminal that opens.
+Cells queued during the mount run once it succeeds."
+  (interactive)
   (let ((session (google-colab--session-name))
         (cli (or (executable-find "colab") (user-error "Colab is not available in exec-path"))))
     (google-colab--ensure-idle session)
     (require 'term)
-    (let* ((buffer (make-term (google-colab--process-name session) cli nil command "-s" session))
-           (process (get-buffer-process buffer)))
-      (process-put process 'google-colab-command command)
-      (add-function :after (process-sentinel process) (lambda (_process _event) (force-mode-line-update t)))
+    (let* ((buffer (make-term (google-colab--process-name session) cli nil "drivemount" "-s" session))
+           (process (get-buffer-process buffer))
+           (output-start (copy-marker (process-mark process))))
+      (process-put process 'google-colab-command "drivemount")
+      (add-function :around (process-sentinel process)
+                    (lambda (sentinel proc event)
+                      (if (memq (process-status proc) '(exit signal))
+                          (let ((success (google-colab--drive-mount-succeeded-p proc output-start)))
+                            (unwind-protect
+                                (funcall sentinel proc event)
+                              (set-marker output-start nil)
+                              (google-colab--finish-queue-prerequisite session success)
+                              (force-mode-line-update t)))
+                        (funcall sentinel proc event))))
       (with-current-buffer buffer
         (term-char-mode))
       (pop-to-buffer buffer)
@@ -2700,7 +2740,8 @@ Clear the session's cell status badges after a successful shutdown."
 ;;;###autoload
 (defun google-colab-auth ()
   "Authenticate the current Colab session for Google Cloud services.
-Sign in in the browser, then enter the code in the Emacs minibuffer."
+Sign in in the browser, then enter the code in the Emacs minibuffer.
+Cells queued during sign-in run once it succeeds."
   (interactive)
   (let ((session (google-colab--session-name)))
     (when (gethash session google-colab--pending-auth)
@@ -2746,7 +2787,8 @@ Include CONTENT and the optional PARENT header."
              (puthash session (or state 'failed) google-colab--auth-results)
              (when socket (websocket-close socket))
              (force-mode-line-update t)
-             (message "%s (%s)" result session)))
+             (message "%s (%s)" result session)
+             (google-colab--finish-queue-prerequisite session (eq state 'success))))
          (cancel ()
            (unless (or finished cancelling)
              (setq cancelling t)
@@ -2817,13 +2859,6 @@ Include CONTENT and the optional PARENT header."
             (unless finished
               (setq timer (run-at-time 600 nil #'finish socket "Google Cloud authentication timed out"))))
         (error (finish nil "Could not connect to the Colab kernel for authentication"))))))
-
-;;;###autoload
-(defun google-colab-drivemount ()
-  "Mount Google Drive at /content/drive in the current Colab session.
-Follow the authorization prompts in the terminal that opens."
-  (interactive)
-  (google-colab--terminal-command "drivemount"))
 
 (defun google-colab-session-status ()
   "Show the current Colab session's status in the echo area."
