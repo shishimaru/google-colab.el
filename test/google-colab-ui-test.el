@@ -10,13 +10,13 @@
 (require 'python)
 
 (defconst google-colab-test--notebook
-  (concat "# %% # Model\n# Model memo\n\n"
-          "# %% ## Training\n# Training memo\n# More notes\n\n"
+  (concat "# %% # Model\n\"\"\"\n# Model memo\n\"\"\"\n\n"
+          "# %% ## Training\n\"\"\"\n# Training memo\n# More notes\n\"\"\"\n\n"
           "# %% #### Empty\n\n"
-          "# %% ## Evaluation\n# Evaluation memo\n\n"
+          "# %% ## Evaluation\n\"\"\"\n# Evaluation memo\n\"\"\"\n\n"
           "# %% Score\nvalue = '''\n# %% # Inside a string\n'''\n\n"
           "# %% Score\nprint(value)\n\n"
-          "# %% # Tail\n# Last memo\nprint(13)"))
+          "# %% # Tail\n\"\"\"\n# Last memo\n\"\"\"\nprint(13)"))
 
 (defmacro google-colab-test--with-notebook (&rest body)
   "Evaluate BODY in a Python buffer with the Colab UI enabled."
@@ -112,6 +112,28 @@
               (call-interactively command)
               (should-not (invisible-p first))
               (should-not (invisible-p second)))))))))
+
+(ert-deftest google-colab-test-shift-tab-cycles-cells-before-first-section ()
+  (let ((google-colab-test--notebook
+         (concat "# %%\n'''\nIntroductory note\n'''\n# %% Named cell\nprint(1)\n"
+                 "# %% # Section\n'''\nSection note\n'''\n# %% Child\nprint(2)\n"))
+        (google-colab-use-speed-keys t))
+    (google-colab-test--with-notebook
+      (setq-local minor-mode-overriding-map-alist
+                  (list (cons 'google-colab-mode google-colab-speed-key-map)))
+      (let ((intro (google-colab-test--line "Introductory note"))
+            (standalone (google-colab-test--line "print(1)"))
+            (section (google-colab-test--line "# %% # Section"))
+            (child (google-colab-test--line "# %% Child"))
+            (body (google-colab-test--line "print(2)")))
+        (dotimes (step 3)
+          (goto-char (point-min))
+          (call-interactively (key-binding (kbd "<backtab>")))
+          (should-not (invisible-p (point-min)))
+          (should-not (invisible-p section))
+          (should (eq (not (null (invisible-p child))) (zerop step)))
+          (dolist (position (list intro standalone body))
+            (should (eq (not (null (invisible-p position))) (< step 2)))))))))
 
 (ert-deftest google-colab-test-duplicate-titles-and-fake-marker ()
   (google-colab-test--with-notebook
@@ -212,8 +234,8 @@
 
 (ert-deftest google-colab-test-local-refontification-updates-memos-and-section-depth ()
   (let ((google-colab-test--notebook
-         (concat "# %% # Root\n# %% ## Subsection\n# Initial note\n"
-                 "value = 1\nother = 2\n# %% # Outside\n")))
+         (concat "# %% # Root\n# %% ## Subsection\n\"\"\"\n# Initial note\n# Value note\n\"\"\"\n"
+                 "# Python comment\nother = 2\n# %% # Outside\n")))
     (google-colab-test--with-notebook
       (setq-local font-lock-mode t)
       (font-lock-ensure)
@@ -223,16 +245,16 @@
                     (memq 'google-colab-text-cell-face
                           (ensure-list (get-text-property (google-colab-test--line text) 'face)))))
         (should (memo-face-p "# Initial note"))
-        (should-not (memo-face-p "value = 1"))
-        (goto-char (google-colab-test--line "value = 1"))
-        (insert "# ")
+        (should (memo-face-p "# Value note"))
+        (should-not (memo-face-p "# Python comment"))
+        (goto-char (google-colab-test--line "# Value note"))
+        (insert "\"\"\"\n")
+        (goto-char (google-colab-test--line "# Python comment"))
+        (forward-line -1)
+        (delete-region (point) (line-beginning-position 2))
         (font-lock-ensure)
-        (should (memo-face-p "# value = 1"))
-        (should-not (memo-face-p "other = 2"))
-        (goto-char (google-colab-test--line "# Initial note"))
-        (delete-char 2)
-        (font-lock-ensure)
-        (should-not (memo-face-p "# value = 1"))
+        (should (memo-face-p "# Initial note"))
+        (should-not (memo-face-p "# Value note"))
         (should (equal (get-char-property (google-colab-test--line "other = 2") 'line-prefix) "│ │ "))
         (goto-char (google-colab-test--line "## Subsection"))
         (search-forward "##")
@@ -242,6 +264,299 @@
         (search-forward "Subsection")
         (should (memq 'google-colab-deep-section-title-face
                       (ensure-list (get-text-property (match-beginning 0) 'face))))))))
+
+(ert-deftest google-colab-test-quoted-section-note-ends-at-closing-quotes ()
+  (let* ((code "# An observed shift is assigned to the quarter of its later month.\nprint(1)\n")
+         (google-colab-test--notebook
+          (concat "# %% # Results\n# %% ## Shift cosine contribution\n"
+                  "\"\"\"\n月ごとの寄与を合計します。\n\n| 指標 | 説明 |\n"
+                  "# %% # Inside the note\n\"\"\"\n\n"
+                  code "\n# %% Child\nprint(2)\n"))
+         (google-colab--queues (make-hash-table :test 'equal))
+         (google-colab-session-name "quoted-note-test"))
+    (google-colab-test--with-notebook
+      (font-lock-ensure)
+      (let ((note (google-colab-test--line "月ごとの寄与"))
+            (comment (google-colab-test--line "# An observed shift")))
+        (should (memq 'google-colab-text-cell-face (ensure-list (get-text-property note 'face))))
+        (should-not (memq 'google-colab-text-cell-face (ensure-list (get-text-property comment 'face))))
+        (should (equal (get-char-property note 'line-prefix) "│ "))
+        (should (equal (get-char-property comment 'line-prefix) "│ │ "))
+        (should (= (length (google-colab--sections)) 2))
+        (cl-letf (((symbol-function 'google-colab--send-code)
+                   (lambda (payload &rest _)
+                     (should (equal (string-trim payload) (string-trim code)))
+                     (google-colab--run-next google-colab-session-name))))
+          (dolist (hidden '(nil t t nil))
+            (goto-char (google-colab-test--line "## Shift cosine contribution"))
+            (should (eq (not (null (invisible-p note))) hidden))
+            (should (eq (not (null (invisible-p comment))) hidden))
+            (google-colab-run-cell)
+            (google-colab-toggle-section)))))))
+
+(ert-deftest google-colab-test-quoted-note-must-be-standalone ()
+  (dolist (body '("'''note \\''' and more text'''" "\"\"\"note\"\"\""
+                  "# Ordinary Python comment" "\"\"\"note\"\"\".strip()" "value = '''text'''" "'''unterminated"))
+    (with-temp-buffer
+      (insert "# %% # Heading\n" body)
+      (goto-char (point-min))
+      (let ((bounds (google-colab--cell-bounds)))
+        (should (equal (google-colab--cell-code bounds t)
+                       (if (member body '("'''note \\''' and more text'''" "\"\"\"note\"\"\""))
+                           "# %% # Heading"
+                         body)))))))
+
+(ert-deftest google-colab-test-code-cell-markdown-notes-stay-out-of-execution ()
+  (let ((google-colab-test--notebook
+         (concat "'''Module docstring'''\n"
+                 "# %%\n'''\n# Unnamed note\n## Details\n# %% # Fake section\n'''\nprint(1)\n"
+                 "# %% Named cell\n\"\"\"\n# Named note\n\"\"\"\n# %%time\nprint(2)\n"
+                 "# %% Note only\n'''\n# Reference\n'''\n"
+                 "# %%\nvalue = '''assigned string'''\nprint(value)\n'''late string'''\n")))
+    (google-colab-test--with-notebook
+      (font-lock-ensure)
+      (dolist (title '("# Unnamed note" "# Named note" "# Reference"))
+        (should (memq 'google-colab-text-cell-face
+                      (ensure-list (get-text-property (google-colab-test--line title) 'face)))))
+      (dolist (text '("Module docstring" "assigned string" "late string"))
+        (should-not (memq 'google-colab-text-cell-face
+                          (ensure-list (get-text-property (google-colab-test--line text) 'face)))))
+      (should-not (google-colab--sections))
+      (should (equal (mapcar #'car (google-colab--section-index)) '("Named cell" "Note only")))
+      (let (runs)
+        (cl-letf (((symbol-function 'google-colab--enqueue)
+                   (lambda (entries) (setq runs (mapcar #'google-colab--entry-code entries)))))
+          (goto-char (google-colab-test--line "# Unnamed note"))
+          (google-colab-run-cell)
+          (should (equal runs '("print(1)\n")))
+          (goto-char (google-colab-test--line "# Named note"))
+          (google-colab-run-cell)
+          (should (equal runs '("%%time\nprint(2)\n")))
+          (goto-char (google-colab-test--line "# Reference"))
+          (should-error (google-colab-run-cell) :type 'user-error)
+          (google-colab-run-all-cells)
+          (should (equal runs '("'''Module docstring'''\n" "print(1)\n" "%%time\nprint(2)\n"
+                                "value = '''assigned string'''\nprint(value)\n'''late string'''\n"))))))))
+
+(ert-deftest google-colab-test-markdown-note-headings-only-affect-font-size ()
+  (let ((google-colab-test--notebook
+         (concat "# %% # Results\n'''\n# Overview\n## Details\n~~~~\n# Code example\n~~~~\n"
+                 "# %% # Markdown title\n###### Small title\n'''\n"
+                 "# Python comment\n# %% ## Actual subsection\nprint(1)\n")))
+    (google-colab-test--with-notebook
+      (font-lock-ensure)
+      (cl-labels ((height (text)
+                    (let* ((faces (ensure-list (get-text-property (google-colab-test--line text) 'face)))
+                           (heading-face (seq-find #'consp faces)))
+                      (plist-get heading-face :height))))
+        (should (> (height "# Overview") (height "## Details") (height "###### Small title")))
+        (should-not (height "# Code example"))
+        (should-not (height "# Python comment"))
+        (should (equal (mapcar (lambda (section) (nth 2 section)) (google-colab--sections))
+                       '("Results" "Actual subsection")))))))
+
+(ert-deftest google-colab-test-markdown-mode-headings-and-table-tab-in-notes ()
+  (skip-unless (require 'markdown-mode nil t))
+  (let ((google-colab-test--notebook
+         (concat "# %% Report\n\"\"\"\nPurpose\n=======\n\nData\n----\n\n"
+                 "| A|Longer |\n|---|---|\n| much longer|2|\n\"\"\"\n"
+                 "value = a | b\n# %% ## Child\nprint(value)\n")))
+    (google-colab-test--with-notebook
+      (font-lock-ensure)
+      (let ((title-face (car (get-text-property (google-colab-test--line "Purpose") 'face)))
+            (subtitle-face (car (get-text-property (google-colab-test--line "Data") 'face))))
+        (should (> (plist-get title-face :height) (plist-get subtitle-face :height))))
+      (goto-char (google-colab-test--line "| A|Longer"))
+      (forward-char 2)
+      (let ((command (lookup-key google-colab-speed-key-map (kbd "TAB"))))
+        (should (eq command #'google-colab--note-table-tab))
+        (call-interactively command))
+      (should (looking-at-p "Longer"))
+      (should (string-match-p (regexp-quote "| A           | Longer |") (buffer-string)))
+      (should (string-match-p (regexp-quote "\"\"\"\nvalue = a | b\n# %% ## Child") (buffer-string)))
+      (goto-char (google-colab-test--line "value = a | b"))
+      (should-not (eq (lookup-key google-colab-speed-key-map (kbd "<tab>")) #'google-colab--note-table-tab))
+      (goto-char (point-min))
+      (should (eq (lookup-key google-colab-speed-key-map (kbd "TAB")) #'google-colab-toggle-section)))))
+
+(ert-deftest google-colab-test-markdown-note-tables-align-japanese-with-source-padding ()
+  (skip-unless (require 'markdown-mode nil t))
+  (let ((google-colab-test--notebook
+         (concat "# %% ## Results\n\"\"\"\n| title       | date |\n"
+                 "|-------------|------|\n| 新東名      | 2025 |\n| ABCDE       | 2026 |\n"
+                 "| 日本語 \\| English | 2027 |\n\"\"\"\n")))
+    (google-colab-test--with-notebook
+      (cl-letf (((symbol-function 'display-graphic-p) (lambda (&rest _) t))
+                ((symbol-function 'string-pixel-width)
+                 (lambda (text)
+                   (cl-loop for character across text sum (if (> character 127) 19 8)))))
+        (font-lock-ensure))
+      (search-forward "| title")
+      (beginning-of-line)
+      (let (rows)
+        (dotimes (_ 5)
+          (push (mapcar (lambda (overlay)
+                          (or (overlay-get overlay 'display)
+                              (get-text-property 0 'display (overlay-get overlay 'before-string))))
+                        (sort (seq-filter (lambda (overlay) (overlay-get overlay 'google-colab-note-table))
+                                          (overlays-in (point) (line-end-position)))
+                              (lambda (a b) (< (overlay-start a) (overlay-start b)))))
+                rows)
+          (forward-line 1))
+        (should (= (length (car rows)) 3))
+        (should (seq-every-p (lambda (row) (equal row (car rows))) rows)))
+      (should (equal (buffer-string) google-colab-test--notebook)))))
+
+(ert-deftest google-colab-test-markdown-note-web-links ()
+  (skip-unless (require 'markdown-mode nil t))
+  (let ((google-colab-test--notebook
+         (concat "# %% Named\n'''\n"
+                 "[Sample model](https://huggingface.co/cl-nagoya/ruri-v3-130m)\n"
+                 "[Reference link][ref]\n\n[ref]: https://example.test/reference\n\n"
+                 "<http://example.test/plain>\n"
+                 (string 96) "[Code example](https://example.test/ignored)" (string 96) "\n"
+                 "[Local path](./example.txt)\n'''\n"
+                 "text = '[Python string](https://example.test/ignored)'\n")))
+    (google-colab-test--with-notebook
+      (font-lock-ensure)
+      (dolist (example '(("Sample model" . "https://huggingface.co/cl-nagoya/ruri-v3-130m")
+                         ("Reference link" . "https://example.test/reference")
+                         ("example.test/plain" . "http://example.test/plain")))
+        (goto-char (point-min))
+        (search-forward (car example))
+        (backward-char)
+        (should-not (invisible-p (point)))
+        (should (equal (get-char-property (point) 'help-echo) (cdr example)))
+        (should (eq (key-binding (kbd "RET")) #'google-colab--open-note-link))
+        (let (opened)
+          (cl-letf (((symbol-function 'browse-url) (lambda (url) (setq opened url))))
+            (call-interactively (key-binding (kbd "RET"))))
+          (should (equal opened (cdr example)))))
+      (goto-char (point-min))
+      (search-forward "[Sample model](https://huggingface.co/cl-nagoya/ruri-v3-130m)")
+      (let ((start (match-beginning 0))
+            (url (1- (point))))
+        (should (invisible-p start))
+        (should (invisible-p url))
+        (google-colab-toggle-note-link-markup)
+        (should-not (invisible-p start))
+        (should-not (invisible-p url))
+        (goto-char (point-min))
+        (google-colab-toggle-section)
+        (should (invisible-p start))
+        (should (invisible-p url))
+        (google-colab-toggle-section)
+        (should-not (invisible-p url))
+        (google-colab-toggle-note-link-markup)
+        (should (invisible-p url)))
+      (dolist (text '("Code example" "Local path" "Python string"))
+        (goto-char (point-min))
+        (search-forward text)
+        (should-not (get-char-property (1- (point)) 'google-colab-note-url)))
+      (setq-local font-lock-mode t)
+      (add-hook 'before-change-functions #'google-colab--remember-section-levels nil t)
+      (add-hook 'after-change-functions #'google-colab--refontify-text-cell t t)
+      (goto-char (point-min))
+      (search-forward "https://huggingface.co/cl-nagoya/ruri-v3-130m")
+      (replace-match "https://example.test/updated" t t)
+      (font-lock-ensure)
+      (goto-char (point-min))
+      (search-forward "Sample model")
+      (should (equal (get-char-property (1- (point)) 'google-colab-note-url)
+                     "https://example.test/updated")))))
+
+(ert-deftest google-colab-test-editing-an-incomplete-markdown-link-keeps-later-text-visible ()
+  (skip-unless (require 'markdown-mode nil t))
+  (let ((google-colab-test--notebook
+         (concat "# %% Named\n'''\n[Model](https://example.test/model)\n"
+                 "Following paragraph (with details).\nAnother line.\n'''\nprint(1)\n")))
+    (google-colab-test--with-notebook
+      (setq-local font-lock-mode t)
+      (add-hook 'before-change-functions #'google-colab--remember-section-levels nil t)
+      (add-hook 'after-change-functions #'google-colab--refontify-text-cell t t)
+      (font-lock-ensure)
+      (goto-char (point-min))
+      (search-forward "model)")
+      (delete-char -1)
+      (font-lock-ensure)
+      (dolist (text '("Following paragraph" "with details" "Another line" "print(1)"))
+        (should-not (invisible-p (google-colab-test--line text))))
+      (should (string-match-p (regexp-quote "Following paragraph (with details).") (buffer-string)))
+      (insert ")")
+      (font-lock-ensure)
+      (goto-char (point-min))
+      (search-forward "https://")
+      (should (invisible-p (point))))))
+
+(ert-deftest google-colab-test-markdown-note-inline-faces-and-images ()
+  (skip-unless (require 'markdown-mode nil t))
+  (require 'url-queue)
+  (let* ((directory (make-temp-file "google-colab-markdown-" t))
+         (picture (expand-file-name "chart.png" directory))
+         (google-colab-test--notebook
+          (concat "# %%\n\"\"\"\n**Important** and *optional* with "
+                  (string 96) "example" (string 96) "\n\n"
+                  "![Relative](chart.png)\n![Absolute](" picture ")\n"
+                  "![Remote](https://example.test/chart.png)\n\"\"\"\n"
+                  "value = \"**ordinary Python string**\"\n"))
+         (run-timer (symbol-function 'run-at-time))
+         scheduled
+         downloaded)
+    (unwind-protect
+        (progn
+          (write-region "" nil picture nil 'silent)
+          (google-colab-test--with-notebook
+            (setq buffer-file-name (expand-file-name "report.py" directory))
+            (font-lock-ensure)
+            (dolist (example '(("Important" . markdown-bold-face)
+                               ("optional" . markdown-italic-face)
+                               ("example" . markdown-inline-code-face)))
+              (goto-char (point-min))
+              (search-forward (car example))
+              (should (memq (cdr example) (get-text-property (1- (point)) 'face))))
+            (goto-char (point-max))
+            (search-backward "ordinary Python string")
+            (should-not (memq 'markdown-bold-face (ensure-list (get-text-property (point) 'face))))
+            (cl-letf (((symbol-function 'display-images-p) (lambda (&rest _) t))
+                      ((symbol-function 'create-image)
+                       (lambda (source &optional _type data-p &rest _)
+                         (list 'image :type 'png (if data-p :data :file) source)))
+                      ((symbol-function 'run-at-time)
+                       (lambda (time repeat function &rest args)
+                         (if (eq function #'google-colab--load-note-image)
+                             (push args scheduled)
+                           (apply run-timer time repeat function args))))
+                      ((symbol-function 'url-queue-retrieve)
+                       (lambda (url callback args &rest _)
+                         (push url downloaded)
+                         (with-current-buffer (generate-new-buffer " *test note image*")
+                           (insert "\nPNG")
+                           (setq-local url-http-response-status 200
+                                       url-http-end-of-headers (copy-marker (point-min)))
+                           (apply callback nil args)))))
+              (goto-char (point-min))
+              (dotimes (_ 2)
+                (font-lock-flush)
+                (font-lock-ensure))
+              (should (= (length scheduled) 1))
+              (apply #'google-colab--load-note-image (car scheduled))
+              (let ((images (seq-filter (lambda (overlay) (overlay-get overlay 'google-colab-note-image))
+                                        (overlays-in (point-min) (point-max)))))
+                (should (= (length images) 3))
+                (should (= (cl-count picture images :test #'equal
+                                     :key (lambda (overlay)
+                                            (plist-get (cdr (overlay-get overlay 'display)) :file))) 2))
+                (should (equal (plist-get (cdr (overlay-get (cadar scheduled) 'display)) :data) "PNG")))
+              (google-colab-toggle-note-images)
+              (font-lock-flush)
+              (font-lock-ensure)
+              (should-not (seq-some (lambda (overlay) (overlay-get overlay 'google-colab-note-image))
+                                    (overlays-in (point-min) (point-max))))
+              (should (= (length scheduled) 1))
+              (should (equal downloaded '("https://example.test/chart.png")))
+              (should (equal (buffer-string) google-colab-test--notebook)))))
+      (delete-file picture)
+      (delete-directory directory))))
 
 (ert-deftest google-colab-test-notes-get-fresh-results-in-a-section-run ()
   (dolist (view '(folded preview expanded))
@@ -282,7 +597,7 @@
                 '((nil nil 0 0) (nil failed 0 1) (nil nil 0 2)
                   (nil success 1 0) (t failed 1 1) (t failed 0 2)))
     (let ((google-colab-test--notebook
-           (concat "# %% # Root\n" (if has-code "print(1)\n" "# Root notes\n")
+           (concat "# %% # Root\n" (if has-code "print(1)\n" "\"\"\"\n# Root notes\n\"\"\"\n")
                    "# %% Child code\nprint(2)\n# %% Last code\nprint(3)\n"))
           (google-colab--queues (make-hash-table :test 'equal))
           (google-colab-session-name "section-result-test")
@@ -458,8 +773,8 @@
   (dolist (cycles '(0 1 2))
     (dolist (command '(google-colab-run-all-cells google-colab-run-cells-before google-colab-run-cells-below))
       (let ((google-colab-test--notebook
-             (concat "# %% # Root\n# %% ## First heading\n# First memo\n# %% First code\nprint(1)\n"
-                     "# %% ## Second heading\n# Second memo\n# %% Second code\nprint(2)\n"))
+             (concat "# %% # Root\n# %% ## First heading\n\"\"\"\n# First memo\n\"\"\"\n# %% First code\nprint(1)\n"
+                     "# %% ## Second heading\n\"\"\"\n# Second memo\n\"\"\"\n# %% Second code\nprint(2)\n"))
             (google-colab--queues (make-hash-table :test 'equal))
             (google-colab-session-name "batch-range-test")
             started)
@@ -495,7 +810,7 @@
         (cl-letf (((symbol-function 'google-colab--enqueue) (lambda (batch) (setq entries batch))))
           (google-colab-run-cell))
           (should (= (length entries) 1))
-          (should (equal (string-trim (google-colab--entry-code (car entries))) "# %% ## Evaluation\n# Evaluation memo"))
+          (should (equal (string-trim (google-colab--entry-code (car entries))) "# %% ## Evaluation"))
           (should (= (point) (google-colab-test--line "## Evaluation")))))
     (let ((google-colab-test--notebook "# %% # Model\nprint(1)\n# %% ## Child\nprint(2)\n"))
       (google-colab-test--with-notebook
@@ -600,7 +915,7 @@
 (ert-deftest google-colab-test-run-next-speed-key-visits-one-cell-at-a-time ()
   (dolist (cycles '(0 1 2))
     (let ((google-colab-test--notebook
-           (concat "# %% # Model\n# Memo\n# %% ## Design\nprint(1)\n"
+           (concat "# %% # Model\n\"\"\"\n# Memo\n\"\"\"\n# %% ## Design\nprint(1)\n"
                    "# %%\n\n# %% Named\nprint(2)\n# %% # End\nprint(3)")))
       (google-colab-test--with-notebook
         (dotimes (_ cycles)
@@ -623,7 +938,7 @@
             (should (= (point) (google-colab-test--line "# %% # End")))
             (call-interactively (lookup-key google-colab-speed-key-map "r"))
             (should (= (point) (google-colab-test--line "# %% # End"))))
-          (should (equal (nreverse runs) '("# %% # Model\n# Memo" "print(1)" "print(2)" "print(3)"))))))))
+          (should (equal (nreverse runs) '("# %% # Model" "print(1)" "print(2)" "print(3)"))))))))
 
 (ert-deftest google-colab-test-forward-nav-includes-unnamed-code-cells ()
   (dolist (preview '(nil t))
@@ -936,7 +1251,7 @@
   (dolist (view '(expanded folded preview))
     (let ((google-colab-test--notebook
            (concat "# %% # Root\n# %% Outside\nprint(0)\nprint(1)\n"
-                   "# %% ## Subsection\n# Notes\n# %% Named\nprint(2)\n# %%\nprint(3)\n"))
+                   "# %% ## Subsection\n\"\"\"\n# Notes\n\"\"\"\n# %% Named\nprint(2)\n# %%\nprint(3)\n"))
           (inhibit-message t)
           (undo-in-region nil)
           (pending-undo-list nil))

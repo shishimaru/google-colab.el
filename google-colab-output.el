@@ -1019,7 +1019,7 @@ If STREAMING is a function, call it to capture the full streaming output."
                     (with-temp-buffer
                       (set-buffer-multibyte nil)
                       (insert-file-contents-literally plot)
-                      (create-image (buffer-string) nil t))))
+                      (create-image (buffer-string) nil t :scale 1.0))))
            (text (concat (unless (string-blank-p output) (concat output "\n"))
                          (when image (concat (propertize "[Colab plot]" 'google-colab-plot-image image) "\n")))))
       (with-current-buffer source

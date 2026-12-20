@@ -476,6 +476,24 @@
       (should-not (seq-some (lambda (overlay) (overlay-get overlay 'google-colab-output))
                             (overlays-in (point-min) (point-max)))))))
 
+(ert-deftest google-colab-test-plot-keeps-native-pixel-scale ()
+  (let ((plot (make-temp-file "google-colab-plot-" nil ".png" "image bytes")))
+    (unwind-protect
+        (with-temp-buffer
+          (insert "# %%\nprint(1)\n")
+          (cl-letf (((symbol-function 'create-image)
+                     (lambda (data _type data-p &rest properties)
+                       (should data-p)
+                       (should (equal data "image bytes"))
+                       (should (eql (plist-get properties :scale) 1.0))
+                       (cons 'image properties)))
+                    ((symbol-function 'google-colab--render-output)
+                     (lambda (_overlay output)
+                       (should (equal (get-text-property 0 'google-colab-plot-image output)
+                                      '(image :scale 1.0))))))
+            (google-colab--show-output "" plot (copy-marker (point-max)))))
+      (delete-file plot))))
+
 (ert-deftest google-colab-test-plot-crop-clamps-both-offsets ()
   (with-temp-buffer
     (let ((overlay (make-overlay (point) (point)))

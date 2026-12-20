@@ -48,6 +48,22 @@
 
 (declare-function make-term "term" (name program &optional startfile &rest switches))
 (declare-function helm-comp-read "ext:helm-mode" (prompt collection &rest args))
+(declare-function markdown-mode "ext:markdown-mode" ())
+(declare-function markdown-heading-at-point "ext:markdown-mode" (&optional pos))
+(declare-function markdown-link-at-pos "ext:markdown-mode" (pos))
+(declare-function markdown-link-url "ext:markdown-mode" ())
+(declare-function markdown-outline-level "ext:markdown-mode" ())
+(declare-function markdown-table-at-point-p "ext:markdown-mode" ())
+(declare-function markdown-table-begin "ext:markdown-mode" ())
+(declare-function markdown-table-end "ext:markdown-mode" ())
+(declare-function markdown-table-forward-cell "ext:markdown-mode" ())
+(declare-function markdown-display-inline-images "ext:markdown-mode" ())
+(declare-function markdown-code-block-at-point-p "ext:markdown-mode" (&optional pos))
+(declare-function markdown-inline-code-at-point-p "ext:markdown-mode" (&optional pos))
+(declare-function url-queue-retrieve "url-queue" (url callback &optional cbargs silent inhibit-cookies))
+(defvar markdown-display-remote-images)
+(defvar markdown-inline-image-overlays)
+(defvar markdown-regex-link-inline)
 (declare-function term-char-mode "term" ())
 (declare-function websocket-open "websocket" (url &rest options))
 (declare-function websocket-send-text "websocket" (websocket text))
@@ -156,6 +172,10 @@ Use Helm when selected and installed.  Otherwise use built-in Imenu."
   :type '(choice (const :tag "Built-in Imenu" imenu)
                  (const :tag "Helm" helm)))
 
+(defcustom google-colab-show-note-images t
+  "Automatically show local and HTTPS Markdown images in section notes."
+  :type 'boolean)
+
 (defcustom google-colab-use-speed-keys t
   "Enable Org-style speed keys in `google-colab-mode'.
 Single-letter commands are active at the start of # %% cell markers."
@@ -247,6 +267,7 @@ States without a displayable override use their default icons."
 (defvar-local google-colab--section-levels-before-change nil)
 (defvar-local google-colab--section-guides nil)
 (defvar-local google-colab--heading-cache nil)
+(defvar-local google-colab--note-link-markup-visible nil)
 (defvar google-colab--changing-section-levels nil)
 
 (defconst google-colab--cell-marker "^#[ \t]*%%\\(?:[ \t]\\|$\\)")
@@ -339,23 +360,40 @@ Use REGEXP to search for a particular kind of marker."
       (forward-line 1)
       (cons start (or (google-colab--find-cell-marker) (point-max))))))
 
+(defun google-colab--quoted-memo-end (limit)
+  "Return the line end of a standalone triple-quoted note at point, before LIMIT."
+  (when (looking-at "\"\"\"\\|'''")
+    (let ((delimiter (match-string-no-properties 0)))
+      (save-excursion
+        (goto-char (match-end 0))
+        (catch 'close
+          (while (search-forward delimiter limit t)
+            ;; A delimiter preceded by an odd number of backslashes is escaped.
+            (let* ((start (- (point) (length delimiter)))
+                   (backslashes (save-excursion (goto-char start) (skip-chars-backward "\\\\"))))
+              (if (cl-evenp backslashes)
+                  (throw 'close (when (looking-at-p "[ \t\r]*$") (line-end-position)))
+                (goto-char (1+ start))))))))))
+
+(defun google-colab--cell-note (bounds)
+  "Return the opening quote and closing line end of the note at BOUNDS."
+  (save-excursion
+    (goto-char (car bounds))
+    (when (looking-at-p google-colab--cell-marker)
+      (forward-line 1)
+      (skip-chars-forward " \t\n\r" (cdr bounds))
+      (when-let ((end (and (< (point) (cdr bounds)) (google-colab--quoted-memo-end (cdr bounds)))))
+        (cons (point) end)))))
+
 (defun google-colab--section-heading (bounds)
-  "Return the level, title and memo end for a section cell at BOUNDS."
+  "Return the level, title and memo end for a section at BOUNDS."
   (save-excursion
     (goto-char (car bounds))
     (when (looking-at google-colab--section-heading-regexp)
       (let ((level (length (match-string 1)))
             (title (string-trim (match-string-no-properties 2)))
-            (text-end (match-end 0))
-            (end (cdr bounds)))
-        (goto-char text-end)
-        (skip-chars-forward " \t\n\r" end)
-        (while (and (< (point) end) (looking-at-p "#")
-                    (not (looking-at-p google-colab--directive)))
-          (end-of-line)
-          (setq text-end (point))
-          (skip-chars-forward " \t\n\r" end))
-        (list level title text-end)))))
+            (text-end (match-end 0)))
+        (list level title (or (cdr (google-colab--cell-note bounds)) text-end))))))
 
 (defun google-colab--text-cell-bounds ()
   "Return the bounds of the section heading cell at point, if any."
@@ -403,17 +441,344 @@ BEG and END delimit the whole span."
     ((or 3 4) (list beg end nil nil nil nil title-beg title-end))
     (_ (list beg end))))
 
+(defun google-colab--note-region (note)
+  "Return the contents of NOTE, excluding its quotes."
+  (when note
+    (save-excursion
+      (goto-char (cdr note))
+      (skip-chars-backward " \t\r")
+      (cons (+ (car note) 3) (- (point) 3)))))
+
+(defun google-colab--call-with-markdown-note (region function)
+  "Call FUNCTION in a temporary Markdown buffer with the text from REGION."
+  (let ((text (buffer-substring-no-properties (car region) (cdr region)))
+        (directory (if buffer-file-name (file-name-directory buffer-file-name) default-directory)))
+    (with-temp-buffer
+      (setq default-directory directory)
+      (insert text)
+      (delay-mode-hooks (markdown-mode))
+      (goto-char (point-min))
+      (funcall function))))
+
+(defun google-colab--style-note-heading (beg end level)
+  "Apply the font size for Markdown heading LEVEL between BEG and END."
+  (when (< beg end)
+    (let ((height (aref [1.7 1.35 1.23 1.14 1.07 1.0] (1- level))))
+      (font-lock-prepend-text-property beg end 'face (list :height height :weight 'bold)))))
+
+(defun google-colab--remove-edited-note-image (overlay after &rest _)
+  "Drop OVERLAY before an edit changes its image link."
+  (unless after (delete-overlay overlay)))
+
+(defun google-colab--note-image-overlay (start end)
+  "Create an image overlay from START to END unless one already exists there."
+  (unless (seq-some (lambda (overlay)
+                     (and (overlay-get overlay 'google-colab-note-image) (= (overlay-start overlay) start)))
+                   (overlays-at start))
+    (let ((overlay (make-overlay start end nil t)))
+      (overlay-put overlay 'google-colab-note-image t)
+      (overlay-put overlay 'evaporate t)
+      (overlay-put overlay 'modification-hooks '(google-colab--remove-edited-note-image))
+      overlay)))
+
+(defun google-colab--finish-note-image (status overlay)
+  "Display the downloaded image on OVERLAY after a successful URL STATUS."
+  (unwind-protect
+      (when (and (not (plist-get status :error))
+                 (overlay-buffer overlay)
+                 (integerp url-http-response-status) (<= 200 url-http-response-status 299)
+                 (and (boundp 'url-http-end-of-headers) url-http-end-of-headers))
+        (let ((data (buffer-substring-no-properties (1+ url-http-end-of-headers) (point-max))))
+          (when-let ((image (ignore-errors (create-image data nil t))))
+            (overlay-put overlay 'display image))))
+    (kill-buffer (current-buffer))))
+
+(defun google-colab--load-note-image (url overlay)
+  "Queue URL for OVERLAY if the image is still enabled."
+  (when (overlay-buffer overlay)
+    (with-current-buffer (overlay-buffer overlay)
+      (require 'url-queue)
+      (condition-case nil
+          (url-queue-retrieve url #'google-colab--finish-note-image (list overlay) t t)
+        (error nil)))))
+
+(defun google-colab--display-markdown-note-images (source offset)
+  "Copy images from the Markdown note to SOURCE, shifted by OFFSET."
+  (save-excursion
+    (goto-char (point-min))
+    (when (search-forward "![" nil t)
+      (let ((markdown-display-remote-images nil))
+        (ignore-errors (markdown-display-inline-images)))
+      (dolist (image markdown-inline-image-overlays)
+        (let ((start (+ offset (overlay-start image)))
+              (end (+ offset (overlay-end image)))
+              (display (overlay-get image 'display)))
+          (with-current-buffer source
+            (when-let ((overlay (google-colab--note-image-overlay start end)))
+              (overlay-put overlay 'display display)))))
+      (goto-char (point-min))
+      (while (re-search-forward markdown-regex-link-inline nil t)
+        (when-let* (((match-beginning 1))
+                    (url (match-string-no-properties 6))
+                    ((string-prefix-p "https://" url t))
+                    (start (match-beginning 0))
+                    (end (match-end 0))
+                    ((not (markdown-code-block-at-point-p start)))
+                    ((not (markdown-inline-code-at-point-p start))))
+          (with-current-buffer source
+            (when-let ((overlay (google-colab--note-image-overlay (+ offset start) (+ offset end))))
+              (run-at-time 0 nil #'google-colab--load-note-image url overlay))))))))
+
+(defun google-colab--note-images-with-property-p (region property)
+  "Return non-nil if an overlay in REGION has PROPERTY."
+  (seq-some (lambda (overlay) (overlay-get overlay property)) (overlays-in (car region) (cdr region))))
+
+(defun google-colab--open-note-link (&optional event)
+  "Open the Markdown note link at point or under mouse EVENT."
+  (interactive (list (and (mouse-event-p last-command-event) last-command-event)))
+  (when event (posn-set-point (event-start event)))
+  (if-let ((url (get-char-property (point) 'google-colab-note-url)))
+      (browse-url url)
+    (user-error "No web link at point")))
+
+(defvar google-colab--note-link-map
+  (let ((map (make-sparse-keymap)))
+    (dolist (key '("RET" "<return>" "<mouse-2>"))
+      (keymap-set map key #'google-colab--open-note-link))
+    map)
+  "Keymap for web links in Colab notes.")
+
+(defun google-colab--clear-note-links (beg end)
+  "Delete Colab note link overlays between BEG and END."
+  (dolist (overlay (overlays-in beg end))
+    (when (or (overlay-get overlay 'google-colab-note-url)
+              (overlay-get overlay 'google-colab-note-link-markup))
+      (delete-overlay overlay))))
+
+;;;###autoload
+(defun google-colab-toggle-note-link-markup ()
+  "Show or hide the Markdown source of labeled links in this buffer."
+  (interactive)
+  (setq google-colab--note-link-markup-visible (not google-colab--note-link-markup-visible))
+  (let ((invisible (unless google-colab--note-link-markup-visible 'google-colab-note-link-markup)))
+    (save-restriction
+      (widen)
+      (dolist (overlay (overlays-in (point-min) (point-max)))
+        (when (overlay-get overlay 'google-colab-note-link-markup)
+          (overlay-put overlay 'invisible invisible)))))
+  (when font-lock-mode (font-lock-flush))
+  (force-window-update (current-buffer)))
+
+(defun google-colab--hide-note-link-markup (start end)
+  "Hide the Markdown link delimiters or destination between START and END."
+  (unless (and (listp buffer-invisibility-spec)
+               (memq 'google-colab-note-link-markup buffer-invisibility-spec))
+    (add-to-invisibility-spec 'google-colab-note-link-markup))
+  (let ((overlay (make-overlay start end nil t)))
+    (overlay-put overlay 'google-colab-note-link-markup t)
+    (unless google-colab--note-link-markup-visible
+      (overlay-put overlay 'invisible 'google-colab-note-link-markup))
+    (overlay-put overlay 'isearch-open-invisible #'delete-overlay)))
+
+(defun google-colab--markdown-note-link-at-point ()
+  "Return Markdown link data for a complete web link on the current line."
+  (condition-case nil
+      (save-restriction
+        ;; An unfinished destination can otherwise match a parenthesis on a later line.
+        (narrow-to-region (line-beginning-position) (line-end-position))
+        (let* ((link (markdown-link-at-pos (point)))
+               (start (nth 0 link))
+               (stop (nth 1 link))
+               (label (nth 2 link))
+               (open (and start label (+ start (length label) 2))))
+          (when (and start stop
+                     (or (not (and open (eq (char-after open) ?\()))
+                         (eql (scan-sexps open 1) stop)))
+            link)))
+    ((scan-error args-out-of-range wrong-type-argument) nil)))
+
+(defun google-colab--font-lock-note-links (source offset beg end)
+  "Copy web links from the Markdown buffer to SOURCE, shifted by OFFSET.
+Update links that intersect BEG through END."
+  (with-current-buffer source
+    (google-colab--clear-note-links beg end))
+  (save-excursion
+    (goto-char (point-min))
+    (while (< (point) (point-max))
+      (let ((next (next-single-property-change (point) 'keymap nil (point-max))))
+        (when-let* (((get-text-property (point) 'keymap))
+                    (link (google-colab--markdown-note-link-at-point)))
+          (pcase-let ((`(,start ,stop ,label ,url ,reference ,_ ,image) link))
+            (when (and start stop (not image))
+              (setq next (max next stop))
+              (when-let* ((target (or url (and reference (markdown-link-url))))
+                          ((or (string-prefix-p "https://" target t) (string-prefix-p "http://" target t)))
+                          (from (+ offset start))
+                          (to (+ offset stop))
+                          ((and (< from end) (< beg to))))
+                (with-current-buffer source
+                  (let ((overlay (make-overlay from to nil t)))
+                    (overlay-put overlay 'google-colab-note-url target)
+                    (overlay-put overlay 'keymap google-colab--note-link-map)
+                    (overlay-put overlay 'mouse-face 'highlight)
+                    (overlay-put overlay 'follow-link t)
+                    (overlay-put overlay 'help-echo target))
+                  (when (and label (not (string-empty-p label)) (eq (char-after from) ?\[))
+                    (google-colab--hide-note-link-markup from (1+ from))
+                    (google-colab--hide-note-link-markup (+ from 1 (length label)) to)))))))
+        (goto-char next)))))
+
+(defun google-colab--note-table-separators (start end offset)
+  "Return the source positions of the pipes in each Markdown row from START to END.
+OFFSET maps positions in the Markdown buffer to the source buffer."
+  (save-excursion
+    (goto-char start)
+    (let (rows)
+      (while (< (point) end)
+        (let ((line-end (line-end-position))
+              pipes)
+          (while (search-forward "|" line-end t)
+            (let ((pipe (1- (point))))
+              (unless (or (markdown-inline-code-at-point-p pipe)
+                          (cl-oddp (save-excursion (goto-char pipe) (skip-chars-backward "\\\\"))))
+                (push (+ offset pipe) pipes))))
+          (when pipes (push (nreverse pipes) rows)))
+        (forward-line 1))
+      (nreverse rows))))
+
+(defun google-colab--note-table-field-width (start end)
+  "Measure the displayed text between START and END, excluding hidden link markup."
+  (let (parts)
+    (while (< start end)
+      (let ((next (next-single-char-property-change start 'invisible nil end)))
+        (unless (eq (get-char-property start 'invisible) 'google-colab-note-link-markup)
+          (push (buffer-substring start next) parts))
+        (setq start next)))
+    (string-pixel-width (apply #'concat (nreverse parts)))))
+
+(defun google-colab--align-note-table (rows)
+  "Align the pipe separators in ROWS by pixel width."
+  (let* ((widths (make-vector (apply #'max (mapcar #'length rows)) 0))
+         (prefix (get-char-property (caar rows) 'line-prefix))
+         (prefix-width (if (stringp prefix) (string-pixel-width prefix) 0))
+         (space-width (string-pixel-width (propertize " " 'face 'markdown-table-face)))
+         layouts)
+    (dolist (row rows)
+      (let ((start (save-excursion (goto-char (car row)) (line-beginning-position)))
+            layout)
+        (cl-loop for pipe in row for column from 0 do
+                 (let* ((padding (if (zerop column) pipe
+                                   (save-excursion
+                                     (goto-char pipe)
+                                     (skip-chars-backward " \t" start)
+                                     (point))))
+                        (width (+ (google-colab--note-table-field-width start padding)
+                                  (if (< padding pipe) space-width 0))))
+                   (aset widths column (max (aref widths column) width))
+                   (push (cons padding pipe) layout))
+                 (setq start pipe))
+        (push (nreverse layout) layouts)))
+    (dolist (row layouts)
+      (let ((position prefix-width))
+        (cl-loop for (padding . pipe) in row for column from 0 do
+                 (cl-incf position (aref widths column))
+                 (let* ((display (list 'space :align-to (list '+ 'left (list position))))
+                        (overlay (make-overlay padding (if (< padding pipe) pipe (1+ pipe)) nil t)))
+                   (overlay-put overlay 'google-colab-note-table t)
+                   (overlay-put overlay 'evaporate t)
+                   (if (< padding pipe)
+                       (overlay-put overlay 'display display)
+                     (overlay-put overlay 'before-string (propertize " " 'display display)))))))))
+
+(defun google-colab--font-lock-note-tables (source offset beg end)
+  "Align Markdown tables intersecting BEG through END in SOURCE.
+OFFSET maps positions in the Markdown buffer to SOURCE."
+  (save-excursion
+    (goto-char (point-min))
+    (while (re-search-forward "^[ \t]*|[ \t]*:?-[-| :\t]*$" nil t)
+      (when (markdown-table-at-point-p)
+        (let* ((divider (line-beginning-position))
+               (start (markdown-table-begin))
+               (stop (markdown-table-end)))
+          (when (and (< start divider) (< (+ offset start) end) (< beg (+ offset stop)))
+            (when-let ((rows (google-colab--note-table-separators start stop offset)))
+              (with-current-buffer source
+                (remove-overlays (+ offset start) (+ offset stop) 'google-colab-note-table t)
+                (google-colab--align-note-table rows))))
+          (goto-char stop))))))
+
+(defun google-colab--font-lock-markdown-note (region beg end)
+  "Apply Markdown faces and links from REGION between BEG and END."
+  (let ((source (current-buffer))
+        (offset (1- (car region)))
+        (show-images (and google-colab-show-note-images (display-images-p)
+                          (not (google-colab--note-images-with-property-p region 'google-colab-note-images-hidden)))))
+    (google-colab--call-with-markdown-note
+     region
+     (lambda ()
+       (font-lock-ensure)
+       (google-colab--font-lock-note-links source offset beg end)
+       (let ((pos (point-min))
+             (limit (min (point-max) (- end offset))))
+         (while (< pos limit)
+           (let ((next (next-single-property-change pos 'face nil limit))
+                 (face (get-text-property pos 'face)))
+             (when (and face (< beg (+ offset next)))
+               (with-current-buffer source
+                 (font-lock-prepend-text-property (max beg (+ offset pos)) (+ offset next) 'face face)))
+             (setq pos next))))
+       (while (< (point) (point-max))
+         (when (markdown-heading-at-point (point))
+           (let ((level (markdown-outline-level))
+                 (start (+ offset (match-beginning 0)))
+                 (stop (+ offset (match-end 0))))
+             (when (and level (<= 1 level 6))
+               (with-current-buffer source
+                 (google-colab--style-note-heading (max beg start) (min end stop) level)))))
+         (goto-char (next-single-property-change (point) 'markdown-heading nil (point-max))))
+       (when (display-graphic-p)
+         (google-colab--font-lock-note-tables source offset beg end))
+       (when show-images
+         (google-colab--display-markdown-note-images source offset))))))
+
+(defun google-colab--font-lock-note (note beg end)
+  "Style the Markdown NOTE between BEG and END."
+  (if (require 'markdown-mode nil t)
+      (google-colab--font-lock-markdown-note (google-colab--note-region note) beg end)
+    (google-colab--font-lock-note-atx-headings (car note) beg end)))
+
+(defun google-colab--font-lock-note-atx-headings (start beg end)
+  "Style hash headings from START between BEG and END when Markdown mode is absent."
+  (save-excursion
+    (goto-char (+ start 3))
+    (forward-line 1)
+    (let (fence)
+      (while (and (< (point) end)
+                  (re-search-forward "^ \\{0,3\\}\\(`\\{3,\\}\\|~\\{3,\\}\\|#\\{1,6\\}\\)\\(.*\\)$" end t))
+        (let* ((marker (match-string-no-properties 1))
+               (rest (match-string-no-properties 2))
+               (kind (aref marker 0)))
+          (cond
+           ((eq kind ?#)
+            (when (and (not fence) (< beg (point)) (string-match-p "\\`[ \t]+[^ \t]" rest))
+              (google-colab--style-note-heading (max beg (match-beginning 1)) (point) (length marker))))
+           ((not fence) (setq fence marker))
+           ((and (eq kind (aref fence 0)) (>= (length marker) (length fence)) (string-blank-p rest))
+            (setq fence nil))))))))
+
 (defun google-colab--font-lock-text-cell (limit)
-  "Match the next section memo up to LIMIT."
+  "Match the next cell note up to LIMIT."
   (catch 'memo
     (while (< (point) limit)
       (let* ((bounds (google-colab--cell-bounds))
-             (heading (google-colab--section-heading bounds)))
-        (when heading
+             (note (google-colab--cell-note bounds)))
+        (when note
           (let* ((body-start (save-excursion (goto-char (car bounds)) (line-beginning-position 2)))
                  (beg (max (point) body-start))
-                 (end (min limit (cdr bounds) (1+ (nth 2 heading)))))
+                 (end (min limit (cdr bounds) (1+ (cdr note)))))
             (when (< beg end)
+              (font-lock-prepend-text-property beg end 'face 'google-colab-text-cell-face)
+              (google-colab--font-lock-note note beg end)
               (put-text-property (car bounds) end 'font-lock-multiline t)
               (goto-char end)
               (set-match-data (list beg end))
@@ -443,23 +808,23 @@ BEG and END delimit the whole span."
   (when-let ((badge (google-colab--status-overlay-at start)))
     (google-colab--display-cell-state badge)))
 
-(defun google-colab--cell-has-body-p (bounds)
-  "Return non-nil if the cell at BOUNDS has any nonblank body text."
+(defun google-colab--cell-code-start (bounds &optional heading)
+  "Return the first position after any separator and note at BOUNDS.
+Use parsed section HEADING when available."
   (save-excursion
-    (goto-char (car bounds))
-    (when (looking-at-p google-colab--cell-marker)
-      (forward-line 1))
-    (skip-chars-forward " \t\n\r\f\v" (cdr bounds))
-    (< (point) (cdr bounds))))
+    (if-let ((note-end (if heading (nth 2 heading) (cdr (google-colab--cell-note bounds)))))
+        (google-colab--memo-boundary note-end)
+      (goto-char (car bounds))
+      (when (looking-at-p google-colab--cell-marker)
+        (forward-line 1))
+      (point))))
 
 (defun google-colab--cell-executable-p (bounds heading)
   "Return non-nil for a nonempty code cell or a HEADING with code at BOUNDS."
-  (if heading
-      (save-excursion
-        (goto-char (nth 2 heading))
-        (skip-chars-forward " \t\n\r\f\v" (cdr bounds))
-        (< (point) (cdr bounds)))
-    (google-colab--cell-has-body-p bounds)))
+  (save-excursion
+    (goto-char (google-colab--cell-code-start bounds heading))
+    (skip-chars-forward " \t\n\r\f\v" (cdr bounds))
+    (< (point) (cdr bounds))))
 
 (defun google-colab--separator-face-at (start)
   "Return the separator face for the cell at START."
@@ -472,7 +837,7 @@ BEG and END delimit the whole span."
      (2 'google-colab-subsection-text-cell-face prepend t)
      (3 'google-colab-deep-section-title-face prepend t))
     (google-colab--font-lock-text-cell
-     (0 'google-colab-text-cell-face prepend))))
+     (0 nil))))
 
 (defun google-colab--memo-boundary (memo-end)
   "Return the first position after the line ending at MEMO-END."
@@ -488,8 +853,10 @@ BEG and END delimit the whole span."
           cell-end layout)
       (while bounds
         (setq cell-end (cdr bounds))
-        (when-let ((heading (google-colab--section-heading bounds)))
-          (push (list (car bounds) (car heading) (google-colab--memo-boundary (nth 2 heading))) layout))
+        (let* ((heading (google-colab--section-heading bounds))
+               (note-end (if heading (nth 2 heading) (cdr (google-colab--cell-note bounds)))))
+          (when note-end
+            (push (list (car bounds) (car heading) (google-colab--memo-boundary note-end)) layout)))
         (setq bounds (when (and (<= cell-end end) (< cell-end (point-max)))
                        (goto-char cell-end)
                        (google-colab--cell-bounds))))
@@ -556,17 +923,19 @@ is its end before the change."
            (layout (google-colab--section-layout-in-change beg end))
            (before (cdr old-layout))
            (after (cdr layout))
+           (sections-before (seq-filter #'cadr before))
+           (sections-after (seq-filter #'cadr after))
            (old-end (+ beg old-length))
            (old-cell-end (when (car old-layout) (+ (car old-layout) (- end old-end))))
            (cell-end (car layout))
            (boundaries-changed (and old-cell-end (/= old-cell-end cell-end)))
            (affected-end (if boundaries-changed (max cell-end old-cell-end) end))
-           (levels-changed (or (/= (length before) (length after))
+           (levels-changed (or (/= (length sections-before) (length sections-after))
                                (cl-some (lambda (old new)
                                           (or (/= (car old) (car new)) (/= (cadr old) (cadr new))))
-                                        before after))))
+                                        sections-before sections-after))))
       (google-colab--discard-invalid-cell-overlays beg affected-end)
-      (when (or levels-changed boundaries-changed
+      (when (or levels-changed boundaries-changed (/= (length before) (length after))
                 (cl-some (lambda (old new)
                            (let* ((boundary (nth 2 old))
                                   (expected (cond ((<= boundary beg) boundary)
@@ -574,6 +943,8 @@ is its end before the change."
                                                   (t beg))))
                              (/= expected (nth 2 new))))
                          before after))
+        (when-let ((range (google-colab--changed-memo-range before after beg end old-end)))
+          (remove-overlays (car range) (cdr range) 'google-colab-note-image t))
         (google-colab--refresh-section-guides))
       (when levels-changed
         (save-excursion
@@ -589,6 +960,9 @@ is its end before the change."
                 (google-colab--discard-section-preview preview))))))
       (when font-lock-mode
         (let ((range (google-colab--changed-memo-range before after beg end old-end)))
+          (when range
+            (google-colab--clear-note-links (car range) (cdr range))
+            (remove-overlays (car range) (cdr range) 'google-colab-note-table t))
           (cond (levels-changed (font-lock-flush (if range (min beg (car range)) beg) (point-max)))
                 (boundaries-changed
                  (font-lock-flush (if range (min beg (car range)) beg)
@@ -622,7 +996,7 @@ The value `all' includes unnamed code cells too."
         (cell-start (google-colab--cell-start))
         parents entries current)
     (dolist (section (google-colab--sections t))
-      (pcase-let ((`(,start ,level ,title ,_) section))
+      (pcase-let ((`(,start ,level ,title . ,_) section))
         (when level
           (while (and parents (>= (car parents) level))
             (pop parents)))
@@ -826,7 +1200,7 @@ Use the interface specified by `google-colab-section-picker'."
       (google-colab--clear-section-guides)
       (let ((start (point-min))
             (depth 0))
-        (pcase-dolist (`(,marker ,level ,_ ,memo-end) (google-colab--sections))
+        (pcase-dolist (`(,marker ,level ,_ ,memo-end . ,_) (google-colab--sections))
           (let ((title-depth (1- level))
                 (body-start (google-colab--memo-boundary memo-end)))
             (when (/= depth title-depth)
@@ -951,19 +1325,23 @@ Each restored fold belongs to its nearest preview."
             (mapc #'google-colab--unfold-section folds)
           (google-colab--fold-cell-body bounds))))))
 
-(defun google-colab--toggle-all-code-cells ()
-  "Fold all marked code cell bodies, or unfold them if already folded."
-  (let (open folded)
+(defun google-colab--toggle-all-code-cells (&optional end fold-only)
+  "Fold marked code cells before END, or unfold them if already folded.
+With FOLD-ONLY, leave already folded cells folded."
+  (let ((limit (or end (point-max)))
+        open folded)
     (save-excursion
       (goto-char (point-min))
-      (goto-char (or (google-colab--find-cell-marker) (user-error "No Colab cell markers in this buffer")))
-      (while (not (eobp))
-        (let ((bounds (google-colab--cell-bounds))
-              (folds (google-colab--cell-body-folds-at (point))))
-          (cond (folds (setq folded (nconc folds folded)))
-                ((< (line-beginning-position 2) (cdr bounds)) (push bounds open)))
-          (goto-char (cdr bounds)))))
-    (if open
+      (when-let ((first (or (google-colab--find-cell-marker nil limit)
+                            (unless end (user-error "No Colab cell markers in this buffer")))))
+        (goto-char first)
+        (while (< (point) limit)
+          (let ((bounds (google-colab--cell-bounds))
+                (folds (google-colab--cell-body-folds-at (point))))
+            (cond (folds (setq folded (nconc folds folded)))
+                  ((< (line-beginning-position 2) (cdr bounds)) (push bounds open)))
+            (goto-char (cdr bounds))))))
+    (if (or open fold-only)
         (dolist (bounds open)
           (when-let ((fold (google-colab--fold-cell-body bounds)))
             (when (and (<= (overlay-start fold) (point)) (< (point) (overlay-end fold)))
@@ -971,8 +1349,9 @@ Each restored fold belongs to its nearest preview."
       (mapc #'google-colab--unfold-section folded))))
 
 (defun google-colab--cycle-all-sections (sections)
-  "Cycle SECTIONS, previewing only sections with child cells."
-  (let (roots)
+  "Cycle SECTIONS and the standalone cells before the first section."
+  (let ((first-section (caar sections))
+        roots)
     (while sections
       (pcase-let ((`(,marker ,level . ,_) (pop sections)))
         (while (and sections (> (nth 1 (car sections)) level))
@@ -988,14 +1367,18 @@ Each restored fold belongs to its nearest preview."
                   roots)))))
     (setq roots (nreverse roots))
     (cond
+     ((null roots)
+      (google-colab--toggle-all-code-cells first-section))
      ((and (seq-some (lambda (root) (nth 4 root)) roots)
            (seq-every-p (lambda (root) (nth 2 root)) roots))
+      (google-colab--toggle-all-code-cells first-section t)
       (dolist (root roots)
         (when (nth 4 root)
           (google-colab--preview-section (car root) (or (car (nth 1 root)) (point-max)) t))))
-     ((and roots (seq-every-p (lambda (root) (if (nth 4 root) (nth 3 root) (nth 2 root))) roots))
-      (google-colab--open-folds-in-range (caar roots) (point-max)))
+     ((seq-every-p (lambda (root) (if (nth 4 root) (nth 3 root) (nth 2 root))) roots)
+      (google-colab--open-folds-in-range (point-min) (point-max)))
      (t
+      (google-colab--toggle-all-code-cells first-section t)
       (dolist (root roots)
         (pcase-let ((`(,marker ,next ,fold . ,_) root))
           (unless fold
@@ -1004,7 +1387,7 @@ Each restored fold belongs to its nearest preview."
                 (goto-char marker))))))))))
 
 (defun google-colab-toggle-all-sections ()
-  "Cycle all Colab sections, or toggle all code cells in a file without sections."
+  "Cycle folding for all Colab sections and standalone marked cells."
   (interactive)
   (if-let ((sections (google-colab--sections)))
       (google-colab--cycle-all-sections sections)
@@ -1718,17 +2101,15 @@ Call FINISH with the exit status and output."
       (apply #'concat (nreverse chunks)))))
 
 (defun google-colab--cell-code (bounds &optional include-heading)
-  "Return code between BOUNDS, including text-only cells if INCLUDE-HEADING."
+  "Return code between BOUNDS, excluding the Markdown note.
+Return the separator for a text-only section if INCLUDE-HEADING."
   (save-excursion
     (goto-char (car bounds))
-    (let ((heading (google-colab--section-heading bounds)))
-      (cond
-       ((and heading (not (google-colab--cell-executable-p bounds heading)))
-        (if include-heading (buffer-substring-no-properties (point) (cdr bounds)) ""))
-       (t
-        (when (looking-at google-colab--cell-marker)
-          (forward-line 1))
-        (google-colab--python-code (point) (cdr bounds)))))))
+    (let* ((heading (google-colab--section-heading bounds))
+           (code (google-colab--python-code (google-colab--cell-code-start bounds heading) (cdr bounds))))
+      (if (and heading (string-blank-p code))
+          (if include-heading (buffer-substring-no-properties (point) (line-end-position)) "")
+        code))))
 
 (defun google-colab--execution-error-p (output)
   "Return non-nil if OUTPUT contains an IPython error traceback.
@@ -2395,6 +2776,63 @@ Return `ignore' in a code cell body, and nil when no binding applies."
        ((= (line-beginning-position) (car bounds))
         command)))))
 
+(defun google-colab--note-table-region ()
+  "Return the quoted note bounds when point is on a pipe-table line."
+  (when (save-excursion (beginning-of-line) (looking-at-p "[ \t]*|"))
+    (when-let ((region (google-colab--note-region (google-colab--cell-note (google-colab--cell-bounds)))))
+      (when (<= (car region) (line-beginning-position) (point) (cdr region))
+        region))))
+
+;;;###autoload
+(defun google-colab-toggle-note-images (&optional show)
+  "Toggle inline images in the current cell note.
+Resolve relative paths from the Python file's directory.
+With prefix argument SHOW, show images even if some are already visible."
+  (interactive "P")
+  (let* ((note (google-colab--cell-note (google-colab--cell-bounds)))
+         (region (or (google-colab--note-region note) (user-error "No Markdown note in this cell")))
+         (start (car region))
+         (end (cdr region)))
+    (if (and (not show) (google-colab--note-images-with-property-p region 'google-colab-note-image))
+        (progn
+          (remove-overlays start end 'google-colab-note-image t)
+          (let ((overlay (make-overlay start end)))
+            (overlay-put overlay 'google-colab-note-images-hidden t)
+            (overlay-put overlay 'evaporate t)))
+      (unless (require 'markdown-mode nil t)
+        (user-error "Install markdown-mode to show images in Colab notes"))
+      (unless (display-images-p)
+        (user-error "This Emacs frame cannot display images"))
+      (remove-overlays start end 'google-colab-note-images-hidden t)
+      (let ((source (current-buffer)))
+        (google-colab--call-with-markdown-note
+         region (lambda () (google-colab--display-markdown-note-images source (1- start))))))))
+
+(defun google-colab--note-table-tab ()
+  "Align the Markdown table and advance one field inside the current note."
+  (interactive)
+  (let* ((region (or (google-colab--note-table-region) (user-error "Point is outside a Colab note table")))
+         (offset (- (point) (car region))))
+    (unless (require 'markdown-mode nil t)
+      (user-error "Install markdown-mode to edit tables in Colab notes"))
+    (pcase-let ((`(,text . ,position)
+                 (google-colab--call-with-markdown-note
+                  region
+                  (lambda ()
+                    (goto-char (+ (point-min) offset))
+                    (unless (markdown-table-at-point-p)
+                      (user-error "Point is outside a Markdown table"))
+                    (markdown-table-forward-cell)
+                    (cons (buffer-substring-no-properties (point-min) (point-max)) (1- (point)))))))
+      (replace-region-contents (car region) (cdr region) (lambda () text))
+      (goto-char (+ (car region) position)))))
+
+(defun google-colab--tab-key (command)
+  "Choose the Markdown table command or the usual Colab folding COMMAND."
+  (if (google-colab--note-table-region)
+      #'google-colab--note-table-tab
+    (google-colab-speed-folding-key command)))
+
 (defalias 'google-colab-speed-toggle-section #'google-colab-toggle-section)
 
 (defun google-colab--speed-delete-cell ()
@@ -2605,14 +3043,15 @@ Return `ignore' in a code cell body, and nil when no binding applies."
                   (list 'menu-item "" (cdr binding) :filter #'google-colab--speed-cell-key)))
     (keymap-set map "S-<left>" '(menu-item "" google-colab-promote-section :filter google-colab--speed-section-key))
     (keymap-set map "S-<right>" '(menu-item "" google-colab-demote-section :filter google-colab--speed-section-key))
-    (dolist (key '("TAB" "<tab>"))
-      (keymap-set map key
-                  '(menu-item "" google-colab-toggle-section :filter google-colab-speed-folding-key)))
     (dolist (key '("<backtab>" "S-<tab>"))
       (keymap-set map key
                   '(menu-item "" google-colab-toggle-all-sections :filter google-colab-speed-folding-key)))
     map)
   "Optional speed keys for `google-colab-mode'.")
+
+(dolist (key '("TAB" "<tab>"))
+  (keymap-set google-colab-speed-key-map key
+              '(menu-item "" google-colab-toggle-section :filter google-colab--tab-key)))
 
 ;;;###autoload
 (define-minor-mode google-colab-mode
@@ -2630,6 +3069,11 @@ Return `ignore' in a code cell body, and nil when no binding applies."
     (google-colab--clear-section-guides)
     (save-restriction
       (widen)
+      (google-colab--clear-note-links (point-min) (point-max))
+      (remove-from-invisibility-spec 'google-colab-note-link-markup)
+      (remove-overlays (point-min) (point-max) 'google-colab-note-table t)
+      (remove-overlays (point-min) (point-max) 'google-colab-note-image t)
+      (remove-overlays (point-min) (point-max) 'google-colab-note-images-hidden t)
       (dolist (overlay (overlays-in (point-min) (point-max)))
         (cond
          ((overlay-get overlay 'google-colab-preview-folds)

@@ -151,9 +151,33 @@ levels. Put optional notes, Python code, or Colab directives directly below
 the heading. Titles use a size based on their level. A separator such as
 `# %% Load data` names a code cell.
 
+Start any marked cell with a standalone `"""` or `'''` block to add a
+Markdown note. This works under section separators, unnamed code separators
+such as `# %%`, and named ones such as `# %% Load data`. Markdown headings
+from `#` through `######` use sizes based on their level and stay inside the
+note.
+
+With [Markdown mode](https://jblevins.org/projects/markdown-mode/) installed,
+Colab styles bold, italics, links, inline code, and Setext headings underlined
+with `===` or `---`. Inside a pipe table in a note, `Tab` aligns the columns
+and moves to the next field.
+
+Markdown web links such as `[Model card](https://example.org/model)` display
+only the label. Click the label or press `RET` to open the link, or hover to
+see its URL. Use `M-x google-colab-toggle-note-link-markup` to edit the
+underlying Markdown.
+
+Images in notes appear automatically in graphical Emacs. Use
+`![Alt text](images/chart.png)` or a public HTTPS image URL.
+Use `M-x google-colab-toggle-note-images` to hide or show images in the current
+note, or customize `google-colab-show-note-images` to turn off automatic display.
+
 ```python
 # %% # Prepare data
-# Use the Drive export for the latest training data.
+"""
+# Data source
+Use the Drive export for the latest training data.
+"""
 
 # %% ## Training data
 
@@ -236,7 +260,7 @@ Press `?` on the marker to show the speed keys in the minibuffer. Customize
 | `i` | Interrupt the current execution. |
 | `q` | Clear the current cell's inline output. |
 | Tab | Cycle a section through folded, separators and titles only, and fully open. From a code cell marker, toggle its body and output. |
-| Shift+Tab | Cycle all sections through folded, titles and separators only, and fully open. In a file without sections, toggle all marked code cell bodies. |
+| Shift+Tab | Cycle the buffer through folded, titles and separators only, and fully open. Standalone cells fold and open with the rest of the buffer. |
 | Shift+Left / Shift+Right | Promote or demote the current section and its descendants in any fold view. |
 
 Sections without child cells skip the titles-only step. In a parent's
@@ -307,7 +331,9 @@ Run these commands with `M-x` or bind them in `google-colab-mode-map`.
 | `google-colab-next-sibling-section` | Move to the next visible cell or heading at the same level. |
 | `google-colab-previous-sibling-section` | Move to the previous visible cell or heading at the same level. |
 | `google-colab-toggle-section` | Cycle a section or toggle a code cell body, like Tab. |
-| `google-colab-toggle-all-sections` | Cycle all sections or toggle all marked code cell bodies in a file without sections. |
+| `google-colab-toggle-all-sections` | Cycle folding for all sections and standalone marked cells. |
+| `google-colab-toggle-note-images` | Show or hide images in the current cell note. |
+| `google-colab-toggle-note-link-markup` | Show or hide the Markdown source for labeled links in the current buffer. |
 | `google-colab-promote-section` | Decrease the level of the section and its descendants. |
 | `google-colab-demote-section` | Increase the level of the section and its descendants. |
 | `google-colab-move-cell-next` | Move cells down within their section, or move a section after its next sibling. |
