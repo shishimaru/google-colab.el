@@ -57,6 +57,7 @@
   (with-temp-buffer
     (insert "print('done')")
     (let ((process (make-pipe-process :name "colab-stream-test" :noquery t))
+          (google-colab-output-max-height nil)
           (location (copy-marker (point-max)))
           scheduled)
       (unwind-protect

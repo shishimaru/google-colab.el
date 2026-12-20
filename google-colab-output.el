@@ -25,9 +25,31 @@
 (require 'mwheel)
 (require 'seq)
 (require 'subr-x)
+(require 'svg)
 
 (defvar google-colab--output-map)
 (defvar google-colab--long-output-map)
+(defvar google-colab--output-scrollbar-map)
+
+(defcustom google-colab-output-max-height 0.25
+  "Maximum height of inline cell output, shared by text, tables and plots.
+A float greater than 0 and at most 1 gives a fraction of the window body
+height.  A positive integer gives a height in pixels.  A list such as
+`(lines 12)' gives the height in window text lines, including margins and
+hints.  Nil uses all available space.  Larger plots can be scrolled."
+  :type '(choice (restricted-sexp :tag "Fraction of window height"
+                                  :value 0.25
+                                  :match-alternatives ((lambda (value) (and (floatp value) (< 0 value) (<= value 1)))))
+                 (const :tag "Fit available window height" nil)
+                 (list :tag "Height in text lines"
+                       (const lines)
+                       (restricted-sexp :tag "Line count"
+                                        :value 12
+                                        :match-alternatives ((lambda (value) (and (integerp value) (> value 0))))))
+                 (restricted-sexp :tag "Maximum height in pixels"
+                                  :value 300
+                                  :match-alternatives ((lambda (value) (and (integerp value) (> value 0))))))
+  :group 'google-colab)
 
 (defface google-colab-output-face
   '((((class color) (background dark)) :background "gray20" :foreground "gainsboro" :extend t)
@@ -36,9 +58,20 @@
   "Face for inline Colab cell output."
   :group 'google-colab)
 
+(defface google-colab-output-scrollbar-track-face
+  '((((background dark)) :background "gray30")
+    (t :background "gray80"))
+  "Face for the inline output scrollbar track."
+  :group 'google-colab)
+
+(defface google-colab-output-scrollbar-thumb-face
+  '((((background dark)) :background "gray65")
+    (t :background "gray45"))
+  "Face for the inline output scrollbar thumb."
+  :group 'google-colab)
+
+(defconst google-colab--scrollbar-width 8)
 (defconst google-colab--output-properties '(google-colab-output my-colab-output my-colab-plot))
-(defconst google-colab--output-visible-lines 20
-  "Number of lines shown at once for long inline output.")
 
 (defun google-colab--remove-output (start end)
   "Remove inline Colab overlays between START and END."
@@ -189,6 +222,16 @@ Use CHARACTER-PIXELS to align the visible separators on graphical frames."
         (cl-incf (cdr hit))))
     hit))
 
+(defun google-colab--output-selection-text (display start end)
+  "Return the text between START and END in DISPLAY, omitting scrollbars."
+  (let (parts)
+    (while (< start end)
+      (let ((next (next-single-property-change start 'google-colab-scrollbar display end)))
+        (unless (get-text-property start 'google-colab-scrollbar display)
+          (push (substring-no-properties display start next) parts))
+        (setq start next)))
+    (apply #'concat (nreverse parts))))
+
 (defun google-colab--close-output-view ()
   "Close the temporary Colab output buffer."
   (interactive)
@@ -270,7 +313,7 @@ Use CHARACTER-PIXELS to align the visible separators on graphical frames."
              (overlay-put overlay 'after-string display)))
          (when (and (overlay-buffer overlay) (/= start end))
            (overlay-put overlay 'after-string highlighted)
-           (let ((selection (substring-no-properties display (min start end) (max start end)))
+           (let ((selection (google-colab--output-selection-text display (min start end) (max start end)))
                  (map (make-sparse-keymap)))
              (keymap-set map "M-w" (lambda () (interactive) (kill-new selection) (message "Copied Colab output")))
              (set-transient-map map nil
@@ -355,7 +398,8 @@ Use CHARACTER-PIXELS to align the visible separators on graphical frames."
   (let* ((margin-face '(:inherit default :extend t))
          (prefix (propertize " \n\n" 'face margin-face))
          (limit (+ (length prefix) (length text)))
-         (long (or (> (length (overlay-get overlay 'google-colab-output-lines)) google-colab--output-visible-lines)
+         (long (or (> (length (overlay-get overlay 'google-colab-output-lines))
+                      (or (overlay-get overlay 'google-colab-output-page-size) 0))
                    (google-colab--plot-scrolls-p overlay 'vertical)))
          (footer (concat footer
                          (unless (string-suffix-p "\n" (or footer text)) "\n")
@@ -364,11 +408,21 @@ Use CHARACTER-PIXELS to align the visible separators on graphical frames."
                           (when (overlay-get overlay 'google-colab-output-at-end)
                             (propertize "\n" 'face margin-face)))))
     (put-text-property 0 1 'cursor t display)
-    (add-text-properties (length prefix) (+ limit (length footer))
-                         (list 'keymap (if long google-colab--long-output-map google-colab--output-map)
-                               'google-colab-output-overlay overlay
-                               'help-echo "Double-click for full output. Drag to select, then M-w to copy.")
-                         display)
+    (let ((start (length prefix))
+          (end (+ limit (length footer))))
+      (put-text-property start end 'google-colab-output-overlay overlay display)
+      (while (< start end)
+        (let* ((bar (consp (get-text-property start 'google-colab-scrollbar display)))
+               (next (next-single-property-change start 'google-colab-scrollbar display end)))
+          (add-text-properties
+           start next
+           (list 'keymap (cond (bar google-colab--output-scrollbar-map)
+                               (long google-colab--long-output-map)
+                               (t google-colab--output-map))
+                 'help-echo (if bar "Click or drag to scroll"
+                              "Double-click for full output. Drag to select, then M-w to copy."))
+           display)
+          (setq start next))))
     (overlay-put overlay 'google-colab-output-text-end limit)
     (overlay-put overlay 'google-colab-output-display display)
     (google-colab--refresh-output-visibility overlay)))
@@ -380,9 +434,13 @@ Use CHARACTER-PIXELS to align the visible separators on graphical frames."
          (output (and overlay (overlay-get overlay 'google-colab-output-lines))))
     (when output
       (if (and (google-colab--plot-at-p position) (google-colab--plot-scrolls-p overlay 'vertical))
-          (google-colab--scroll-plot overlay 0 (* lines (frame-char-height (window-frame (posn-window position)))))
-        (let* ((first (overlay-get overlay 'google-colab-output-first))
-               (next (max 0 (min (+ first lines) (- (length output) google-colab--output-visible-lines)))))
+          (let* ((height (cdr (overlay-get overlay 'google-colab-output-plot-view)))
+                 (pixels (* lines (frame-char-height (window-frame (posn-window position))))))
+            (google-colab--scroll-plot overlay 0 (max (- height) (min pixels height))))
+        (let* ((height (or (overlay-get overlay 'google-colab-output-page-size) (length output)))
+               (first (overlay-get overlay 'google-colab-output-first))
+               (step (max (- height) (min lines height)))
+               (next (max 0 (min (+ first step) (- (length output) height)))))
           (unless (= first next)
             (google-colab--show-output-lines overlay next)))))))
 
@@ -419,46 +477,166 @@ Use CHARACTER-PIXELS to align the visible separators on graphical frames."
   "S-<mouse-4>" (lambda (event) (interactive "e") (google-colab--scroll-output event -3))
   "S-<mouse-5>" (lambda (event) (interactive "e") (google-colab--scroll-output event 3)))
 
+(defun google-colab--scrollbar-metrics (track offset visible total minimum-thumb)
+  "Return thumb position and size for TRACK, given OFFSET, VISIBLE and TOTAL.
+MINIMUM-THUMB is measured in the same units as TRACK."
+  (let* ((thumb (min (max 1 (1- track)) (max minimum-thumb (round (* track visible) total))))
+         (start (round (* (- track thumb) offset) (- total visible))))
+    (cons start thumb)))
+
+(defun google-colab--scrollbar-piece (axis start height metrics &optional plot precise)
+  "Draw a scrollbar segment for AXIS from START for HEIGHT pixels.
+METRICS contains the thumb start and size.  PLOT identifies a plot segment.
+PRECISE draws a pixel-sized thumb for a track occupying a single text row."
+  (pcase-let* ((`(,thumb-start . ,thumb-height) metrics)
+               (width google-colab--scrollbar-width)
+               (thumb-face 'google-colab-output-scrollbar-thumb-face)
+               (track-face 'google-colab-output-scrollbar-track-face)
+               (thumb-end (+ thumb-start thumb-height))
+               (face (if (<= thumb-start (+ start (/ height 2)) (1- thumb-end)) thumb-face track-face))
+               (display (if (or plot precise)
+                            (let ((svg (svg-create width height))
+                                  (low (max start thumb-start))
+                                  (high (min (+ start height) thumb-end)))
+                              (svg-rectangle svg 0 0 width height :fill (face-background track-face nil t))
+                              (when (< low high)
+                                (svg-rectangle svg 0 (- low start) width (- high low) :fill (face-background thumb-face nil t)))
+                              (svg-image svg :scale 1))
+                          `(space :width (,width)))))
+    (concat (propertize " " 'display `(space :align-to (- right (,(+ width 2))))
+                        'google-colab-scrollbar t)
+            (propertize " " 'display display 'face face 'google-colab-plot-image plot
+                        'google-colab-scrollbar (list axis start thumb-start thumb-height)
+                        'mouse-face 'highlight))))
+
+(defun google-colab--scrollbar-seek (overlay axis position track thumb)
+  "Move OVERLAY's scrollbar on AXIS to POSITION within TRACK for a THUMB of its size."
+  (let* ((plot (eq axis 'plot))
+         (range (if plot
+                    (- (cdr (overlay-get overlay 'google-colab-output-plot-size))
+                       (cdr (overlay-get overlay 'google-colab-output-plot-view)))
+                  (- (length (overlay-get overlay 'google-colab-output-lines))
+                     (overlay-get overlay 'google-colab-output-page-size))))
+         (travel (max 1 (- track thumb)))
+         (offset (round (* range (max 0 (min position travel))) travel)))
+    (if plot
+        (google-colab--scroll-plot overlay 0 (- offset (cdr (overlay-get overlay 'google-colab-output-plot-offset))))
+      (unless (= offset (overlay-get overlay 'google-colab-output-first))
+        (google-colab--show-output-lines overlay offset)))))
+
+(defun google-colab--drag-output-scrollbar (event)
+  "Scroll inline output by clicking or dragging its scrollbar with EVENT."
+  (interactive "e")
+  (let* ((position (event-start event))
+         (hit (posn-string position))
+         (overlay (car (google-colab--output-at position)))
+         (bar (and hit (get-text-property (cdr hit) 'google-colab-scrollbar (car hit))))
+         (local-y (cdr (posn-object-x-y position))))
+    (when (and overlay (consp bar) (numberp local-y))
+      (pcase-let* ((`(,axis ,start ,thumb-start ,thumb-height) bar)
+                   (track (overlay-get overlay (if (eq axis 'plot) 'google-colab-output-plot-track
+                                                'google-colab-output-text-track)))
+                   (clicked (+ start local-y))
+                   (grab (if (<= thumb-start clicked (1- (+ thumb-start thumb-height)))
+                             (- clicked thumb-start)
+                           (/ thumb-height 2)))
+                   (top (- (cdr (posn-x-y position)) clicked))
+                   (window (posn-window position))
+                   (done nil))
+        (google-colab--scrollbar-seek overlay axis (- clicked grab) track thumb-height)
+        (track-mouse
+          (while (and (not done) (overlay-buffer overlay))
+            (let ((input (read-event)))
+              (if (mouse-movement-p input)
+                  (let ((target (event-end input)))
+                    (when (eq (posn-window target) window)
+                      (google-colab--scrollbar-seek
+                       overlay axis (- (cdr (posn-x-y target)) top grab) track thumb-height)))
+                (unless (memq (event-basic-type input) '(mouse-1 down-mouse-1))
+                  (push input unread-command-events))
+                (setq done t)))))))))
+
+(defvar-keymap google-colab--output-scrollbar-map
+  :parent google-colab--long-output-map
+  "<down-mouse-1>" #'google-colab--drag-output-scrollbar
+  "<double-mouse-1>" #'ignore)
+
 (defun google-colab--show-output-lines (overlay first)
   "Display a page of output on OVERLAY starting at line index FIRST."
   (let* ((lines (overlay-get overlay 'google-colab-output-lines))
-         (end (min (length lines) (+ first google-colab--output-visible-lines)))
+         (count (or (overlay-get overlay 'google-colab-output-page-size) (length lines)))
+         (first (min first (max 0 (- (length lines) count))))
+         (end (min (length lines) (+ first count)))
          (width (overlay-get overlay 'google-colab-output-table-width))
+         (text-width (overlay-get overlay 'google-colab-output-text-width))
          (total (overlay-get overlay 'google-colab-output-table-total))
          (left (overlay-get overlay 'google-colab-output-left))
          (pixels (overlay-get overlay 'google-colab-output-table-pixels))
          (page (seq-subseq lines first end))
          (plot (seq-some (lambda (line) (get-text-property 0 'google-colab-plot-image line)) page))
+         (row (overlay-get overlay 'google-colab-output-scrollbar-row))
+         (text-rows (- (length page) (if plot 1 0)))
+         (text-track (when (and row (> (length lines) count))
+                       (* row (max 1 text-rows))))
+         (text-thumb (when text-track
+                       (google-colab--scrollbar-metrics
+                        text-track first count (length lines) (if (> text-rows 1) row 6))))
+         (plot-track (when (and row plot (google-colab--plot-scrolls-p overlay 'vertical))
+                       (cdr (overlay-get overlay 'google-colab-output-plot-view))))
+         (plot-thumb (when plot-track
+                       (google-colab--scrollbar-metrics
+                        plot-track (cdr (overlay-get overlay 'google-colab-output-plot-offset)) plot-track
+                        (cdr (overlay-get overlay 'google-colab-output-plot-size)) 6)))
+         (text-top 0)
          (text (mapconcat (lambda (line)
-                            (cond ((get-text-property 0 'google-colab-plot-image line)
-                                   (google-colab--plot-line-view line overlay))
-                                  ((get-text-property 0 'google-colab-table line)
-                                   (google-colab--table-line-view line left width pixels))
-                                  (t line)))
+                            (if (get-text-property 0 'google-colab-plot-image line)
+                                (concat (google-colab--plot-line-view line overlay)
+                                        (when plot-thumb
+                                          (google-colab--scrollbar-piece 'plot 0 plot-track plot-thumb plot)))
+                              (prog1
+                                  (concat (cond ((get-text-property 0 'google-colab-table line)
+                                                 (google-colab--table-line-view line left width pixels))
+                                                ((and text-width (> (string-width line) text-width))
+                                                 (truncate-string-to-width line text-width nil nil "…"))
+                                                (t line))
+                                          (when text-thumb
+                                            (google-colab--scrollbar-piece 'text text-top row text-thumb nil (= text-rows 1))))
+                                (when text-thumb (cl-incf text-top row)))))
                           page "\n"))
          (plot-hint (when plot
                       (let ((controls (delq nil (list (when (google-colab--plot-scrolls-p overlay 'vertical) "Shift+wheel")
                                                      (when (google-colab--plot-scrolls-p overlay 'horizontal) "Scroll sideways")))))
                         (when controls
                           (propertize (concat "Plot · " (string-join controls " · ")) 'google-colab-plot-image plot)))))
-         (labels (delq nil (list (when (> (length lines) google-colab--output-visible-lines)
+         (labels (delq nil (list (when (> (length lines) count)
                                   (format "Lines %d–%d of %d · Shift+wheel" (1+ first) end (length lines)))
                                 (when (and total (> total width))
                                   (format "Columns %d–%d of %d · Scroll sideways" (1+ left) (+ left width) total))
                                 plot-hint))))
     (overlay-put overlay 'google-colab-output-first first)
+    (overlay-put overlay 'google-colab-output-text-track text-track)
+    (overlay-put overlay 'google-colab-output-plot-track plot-track)
     (if labels
         (google-colab--set-output-display
-         overlay text (propertize (concat "\n" (string-join labels " · ") "\n") 'face '(shadow google-colab-output-face)))
+         overlay text (concat "\n"
+                              (propertize (string-join labels " · ") 'face '(shadow google-colab-output-face))
+                              (when (and text-thumb (zerop text-rows))
+                                (google-colab--scrollbar-piece 'text 0 row text-thumb nil t))
+                              "\n"))
       (google-colab--set-output-display overlay (concat text "\n")))))
 
-(defun google-colab--table-window-width (window)
-  "Return the number of table columns that fit in WINDOW."
+(defun google-colab--output-window-width (window face)
+  "Return the number of columns in FACE that fit in WINDOW."
   (with-selected-window window
     (let* ((body (window-body-width window t))
            (gutter (if display-line-numbers (line-number-display-width 'pixels) 0))
-           (column (window-font-width window 'fixed-pitch)))
-      (max 1 (min (window-max-chars-per-line window 'fixed-pitch) (/ (1- (- body gutter)) column))))))
+           (column (window-font-width window face)))
+      (max 1 (min (window-max-chars-per-line window face)
+                  (/ (- body gutter 1 (google-colab--scrollbar-gutter window)) column))))))
+
+(defun google-colab--table-window-width (window)
+  "Return the number of table columns that fit in WINDOW."
+  (google-colab--output-window-width window 'fixed-pitch))
 
 (defun google-colab--table-window (buffer)
   "Return the narrowest window showing BUFFER, or nil."
@@ -483,14 +661,26 @@ Return non-nil when the display dimensions change."
 (defun google-colab--plot-window-width (window)
   "Return the horizontal space for a plot in WINDOW, in pixels."
   (with-selected-window window
-    (- (window-body-width window t) (if display-line-numbers (line-number-display-width 'pixels) 0) 1)))
+    (- (window-body-width window t) (if display-line-numbers (line-number-display-width 'pixels) 0)
+       1 (google-colab--scrollbar-gutter window))))
 
-(defun google-colab--plot-window-height (window)
-  "Return the vertical space for a plot in WINDOW, in pixels."
-  (- (window-body-height window t) (* 4 (frame-char-height (window-frame window)))))
+(defun google-colab--scrollbar-gutter (window)
+  "Return the width to reserve for scrollbars in WINDOW."
+  (if (and (display-graphic-p (window-frame window)) (image-type-available-p 'svg))
+      (+ google-colab--scrollbar-width 4)
+    0))
 
-(defun google-colab--set-plot-window (overlay windows)
-  "Fit the plot on OVERLAY to the available space in WINDOWS.
+(defun google-colab--output-window-height (window)
+  "Return the height limit for inline output in WINDOW, in pixels."
+  (let ((height (window-body-height window t))
+        (limit google-colab-output-max-height))
+    (cond ((floatp limit) (floor (* height limit)))
+          ((consp limit) (min height (* (cadr limit) (window-font-height window 'default))))
+          (limit (min height limit))
+          (t height))))
+
+(defun google-colab--set-plot-window (overlay windows height)
+  "Fit the plot on OVERLAY to HEIGHT in pixels and the width of WINDOWS.
 Return non-nil when the crop changes."
   (let* ((image (overlay-get overlay 'google-colab-output-plot))
          (windows (seq-filter (lambda (window) (display-images-p (window-frame window)))
@@ -498,7 +688,7 @@ Return non-nil when the crop changes."
          (size (and image windows (image-size image t (window-frame (car windows)))))
          (view (when size
                  (cons (max 1 (min (car size) (apply #'min (mapcar #'google-colab--plot-window-width windows))))
-                       (max 1 (min (cdr size) (apply #'min (mapcar #'google-colab--plot-window-height windows))))))))
+                       (max 1 (min (cdr size) height))))))
     (unless (and (equal size (overlay-get overlay 'google-colab-output-plot-size))
                  (equal view (overlay-get overlay 'google-colab-output-plot-view)))
       (overlay-put overlay 'google-colab-output-plot-size size)
@@ -508,45 +698,72 @@ Return non-nil when the crop changes."
           (google-colab--set-plot-offset overlay (car offset) (cdr offset))))
       t)))
 
+(defun google-colab--set-output-window (overlay windows)
+  "Fit OVERLAY's text and plot to WINDOWS.
+Return non-nil when the text viewport or plot crop changes."
+  (let* ((windows (or windows (list (selected-window))))
+         (row (apply #'max (mapcar (lambda (window) (window-font-height window 'default)) windows)))
+         (scrollbar-row (when (seq-every-p (lambda (window) (> (google-colab--scrollbar-gutter window) 0)) windows)
+                          row))
+         (width (apply #'min (mapcar (lambda (window) (google-colab--output-window-width window 'default)) windows)))
+         ;; Leave room for margins and the output hints.
+         (height (max row (- (apply #'min (mapcar #'google-colab--output-window-height windows)) (* 4 row))))
+         (plot (overlay-get overlay 'google-colab-output-plot))
+         (mixed (and plot (> (length (overlay-get overlay 'google-colab-output-lines)) 1)))
+         (text-height (if mixed
+                          (* row (min (1- (length (overlay-get overlay 'google-colab-output-lines)))
+                                      (max 1 (/ height (* 2 row)))))
+                        0))
+         (plot-changed (and plot (google-colab--set-plot-window overlay windows (- height text-height))))
+         (plot-height (cdr (overlay-get overlay 'google-colab-output-plot-view)))
+         (count (if plot-height
+                    (1+ (max 0 (/ (- height (max row plot-height)) row)))
+                  (max 1 (/ height row))))
+         (changed (or (not (eql count (overlay-get overlay 'google-colab-output-page-size)))
+                      (not (eql width (overlay-get overlay 'google-colab-output-text-width)))
+                      (not (eql scrollbar-row (overlay-get overlay 'google-colab-output-scrollbar-row))))))
+    (overlay-put overlay 'google-colab-output-page-size count)
+    (overlay-put overlay 'google-colab-output-text-width width)
+    (overlay-put overlay 'google-colab-output-scrollbar-row scrollbar-row)
+    (or changed plot-changed)))
+
 (defun google-colab--resize-output (window)
-  "Fit inline tables and plots to the windows showing the buffer of WINDOW."
+  "Fit inline outputs to the windows showing the buffer of WINDOW."
   (with-current-buffer (window-buffer window)
     (save-restriction
       (widen)
       (let ((narrowest (google-colab--table-window (current-buffer)))
             (windows (get-buffer-window-list (current-buffer) nil t)))
         (dolist (overlay (overlays-in (point-min) (point-max)))
-          (let ((table-changed (and (overlay-get overlay 'google-colab-output-table-total)
-                                    (google-colab--set-table-window overlay narrowest)))
-                (plot-changed (and (overlay-get overlay 'google-colab-output-plot)
-                                   (google-colab--set-plot-window overlay windows))))
-            (when (or table-changed plot-changed)
-              (google-colab--show-output-lines overlay (overlay-get overlay 'google-colab-output-first)))))))))
+          (when-let ((lines (overlay-get overlay 'google-colab-output-lines)))
+            (let* ((first (overlay-get overlay 'google-colab-output-first))
+                   (old-count (or (overlay-get overlay 'google-colab-output-page-size) (length lines)))
+                   (at-tail (>= (+ first old-count) (length lines)))
+                   (table-changed (and (overlay-get overlay 'google-colab-output-table-total)
+                                       (google-colab--set-table-window overlay narrowest)))
+                   (window-changed (google-colab--set-output-window overlay windows)))
+              (when (or table-changed window-changed)
+                (google-colab--show-output-lines overlay (if at-tail (length lines) first))))))))))
 
 (defun google-colab--render-output (overlay text)
   "Render TEXT on OVERLAY, initially showing its newest lines."
   (let* ((lines (split-string (string-remove-suffix "\n" text) "\n"))
          (table-lines (seq-filter (lambda (line) (get-text-property 0 'google-colab-table line)) lines))
-         (plot (seq-some (lambda (line) (get-text-property 0 'google-colab-plot-image line)) lines)))
+         (plot (seq-some (lambda (line) (get-text-property 0 'google-colab-plot-image line)) lines))
+         (buffer (overlay-buffer overlay)))
     (overlay-put overlay 'google-colab-output-table-total nil)
     (overlay-put overlay 'google-colab-output-plot plot)
-    (when (or table-lines plot)
-      (with-current-buffer (overlay-buffer overlay)
-        (when table-lines
-          (overlay-put overlay 'google-colab-output-table-total (apply #'max (mapcar #'string-width table-lines)))
-          (overlay-put overlay 'google-colab-output-left 0)
-          (google-colab--set-table-window overlay (google-colab--table-window (current-buffer))))
-        (when plot
-          (overlay-put overlay 'google-colab-output-plot-offset '(0 . 0))
-          (google-colab--set-plot-window overlay (get-buffer-window-list (current-buffer) nil t)))
-        (add-hook 'window-size-change-functions #'google-colab--resize-output nil t)))
-    (if (or table-lines plot (> (length lines) google-colab--output-visible-lines))
-        (progn
-          (overlay-put overlay 'google-colab-output-lines (vconcat lines))
-          (google-colab--show-output-lines
-           overlay (max 0 (- (length lines) google-colab--output-visible-lines))))
-      (overlay-put overlay 'google-colab-output-lines nil)
-      (google-colab--set-output-display overlay text))))
+    (overlay-put overlay 'google-colab-output-lines (vconcat lines))
+    (with-current-buffer buffer
+      (when table-lines
+        (overlay-put overlay 'google-colab-output-table-total (apply #'max (mapcar #'string-width table-lines)))
+        (overlay-put overlay 'google-colab-output-left 0)
+        (google-colab--set-table-window overlay (google-colab--table-window buffer)))
+      (when plot
+        (overlay-put overlay 'google-colab-output-plot-offset '(0 . 0)))
+      (google-colab--set-output-window overlay (get-buffer-window-list buffer nil t))
+      (add-hook 'window-size-change-functions #'google-colab--resize-output nil t)
+      (google-colab--show-output-lines overlay (length lines)))))
 
 (defun google-colab--show-output (output plot location &optional streaming)
   "Display OUTPUT and any PLOT at LOCATION.

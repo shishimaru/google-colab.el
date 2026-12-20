@@ -126,8 +126,18 @@ Customize `google-colab-notification-command` to use another command. For exampl
 Text output streams inline as Colab sends it while the cell runs. Tables and
 plots are formatted when the run finishes.
 
+In `M-x customize-group RET google-colab RET`, set
+`google-colab-output-max-height` to set the height available to inline output.
+Text, tables, and plots share that space. The default of `0.25` uses a quarter
+of the window height. Use `'(lines 12)` in Lisp for a height of 12 text lines,
+including margins and hints. A positive integer gives a pixel limit, and
+`nil` uses the full window height. Long text lines are clipped inline and
+shown in full when you double-click the result.
+
 The mouse wheel scrolls the Python buffer even when the pointer is over a
 result. Hold Shift while scrolling to move through a long result in place.
+In graphical Emacs with SVG support, click or drag the scrollbar on the right
+of a long result to scroll it directly.
 Tables show one line per row. Scroll sideways over a wide table to see more
 columns.
 Over a large plot, hold Shift while scrolling to see more of the plot vertically.
