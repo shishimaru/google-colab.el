@@ -202,7 +202,8 @@ Compare datasets
 Use `M-x google-colab-imenu-section` to jump to a section heading or a named
 code cell such as `# %% Load training data`. Entries appear in file order,
 with indentation for subsections and the named cells they contain. The picker
-selects the section containing point by default. It uses
+selects the named cell or section at point. In an unnamed cell, it selects
+the containing section. It uses
 built-in Emacs completion by default. If you have Helm installed, set
 `google-colab-section-picker` to `helm` to open a Helm results window.
 

@@ -619,7 +619,7 @@ The value `all' includes unnamed code cells too."
 (defun google-colab--section-index ()
   "Return an Imenu index of sections and named cells in outline order."
   (let ((used (make-hash-table :test 'equal))
-        (origin (point))
+        (cell-start (google-colab--cell-start))
         parents entries current)
     (dolist (section (google-colab--sections t))
       (pcase-let ((`(,start ,level ,title ,_) section))
@@ -634,9 +634,9 @@ The value `all' includes unnamed code cells too."
           (puthash name 1 used)
           (push (cons name (copy-marker start)) entries))
         (when level
-          (push level parents)
-          (when (<= start origin)
-            (setq current (caar entries))))))
+          (push level parents))
+        (when (or (= start cell-start) (and level (< start cell-start)))
+          (setq current (caar entries)))))
     (when current
       (put-text-property 0 (length current) 'google-colab-imenu-current-section t current))
     (nreverse entries)))
@@ -650,7 +650,8 @@ The value `all' includes unnamed code cells too."
 
 (defun google-colab-imenu-section ()
   "Select a Colab section or named code cell and jump to it.
-Start with the section containing point selected.
+Start with the named cell or section at point selected.
+In an unnamed code cell, select its containing section.
 Use the interface specified by `google-colab-section-picker'."
   (interactive)
   (let* ((index (google-colab--section-index))

@@ -125,6 +125,30 @@
         (should (= (point) target))
         (should-not (invisible-p (point)))))))
 
+(ert-deftest google-colab-test-imenu-preselects-current-cell ()
+  (google-colab-test--with-notebook
+    (goto-char (point-max))
+    (insert "\n\n# %%\nprint(99)\n")
+    (dolist (example '(("print(value)" . "    Score [2]")
+                       ("# %% Score" . "    Score")
+                       ("# Evaluation memo" . "  Evaluation")
+                       ("print(99)" . "Tail")))
+      (dolist (google-colab-section-picker '(imenu helm))
+        (goto-char (google-colab-test--line (car example)))
+        (let ((features (cons 'helm-mode features))
+              selected)
+          (cl-letf (((symbol-function 'completing-read)
+                     (lambda (_prompt _index _predicate _require-match _initial _history default)
+                       (setq selected default)))
+                    ((symbol-function 'helm-comp-read)
+                     (lambda (_prompt names &rest options)
+                       (let ((pattern (plist-get options :preselect)))
+                         (setq selected (and pattern
+                                             (seq-find (lambda (name) (string-match-p pattern name)) names))))))
+                    ((symbol-function 'imenu) #'ignore))
+            (google-colab-imenu-section))
+          (should (equal selected (cdr example))))))))
+
 (ert-deftest google-colab-test-output-at-eof-follows-fold ()
   (google-colab-test--with-notebook
     (let ((location (copy-marker (point-max))))
