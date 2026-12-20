@@ -834,7 +834,10 @@ Use the interface specified by `google-colab-section-picker'."
             (google-colab--add-section-guide start body-start title-depth)
             (setq start body-start
                   depth level)))
-        (google-colab--add-section-guide start (point-max) depth)))))
+        (google-colab--add-section-guide start (point-max) depth))
+      (when-let* (((memq #'google-colab--resize-output window-size-change-functions))
+                  (window (get-buffer-window (current-buffer) t)))
+        (google-colab--resize-output window)))))
 
 (defun google-colab--open-folds-in-range (start end)
   "Open folds and previews that start between START and END."
