@@ -887,7 +887,7 @@ is its end before the change."
       (cons start stop))))
 
 (defun google-colab--discard-invalid-cell-overlays (beg end)
-  "Discard badges and folds with invalid separators near BEG through END."
+  "Discard badges, folds and outputs with invalid anchors near BEG through END."
   (save-excursion
     (goto-char beg)
     (let ((start (line-beginning-position))
@@ -898,6 +898,13 @@ is its end before the change."
           (let* ((kind (overlay-get overlay 'invisible))
                  (fold (memq kind '(google-colab-code-cell google-colab-section)))
                  (preview (overlay-get overlay 'google-colab-preview-folds)))
+            (when (overlay-get overlay 'google-colab-output)
+              (goto-char position)
+              (if (or (eolp) (and (bolp) (looking-at-p google-colab--cell-marker)))
+                  (unless (eq (overlay-get overlay 'google-colab-output-at-end) (eobp))
+                    (google-colab--set-output-at-end overlay (eobp))
+                    (google-colab--refresh-output-visibility overlay))
+                (delete-overlay overlay)))
             (when (or fold preview (overlay-get overlay 'google-colab-cell-status))
               (goto-char position)
               (let ((at-end (eolp)))
@@ -913,6 +920,8 @@ is its end before the change."
 
 (defun google-colab--refontify-text-cell (beg end old-length)
   "Refresh text cells near the edit between BEG and END."
+  (when (and (zerop old-length) (< beg end))
+    (google-colab--keep-output-above-inserted-lines beg end))
   (when (and undo-in-progress
              (save-excursion
                (goto-char beg)
@@ -1864,12 +1873,30 @@ With a numeric prefix argument, use LEVEL as the heading depth."
   (let ((notice (regexp-quote (format "[Image saved to: %s]" plot))))
     (replace-regexp-in-string (concat "^" notice "\\(?:\n\\|\\'\\)") "" output)))
 
+(defun google-colab--execution-output-location (process)
+  "Return the display location for PROCESS if it still ends its original cell."
+  (when-let* ((location (process-get process 'google-colab-location))
+              (source (marker-buffer location)))
+    (let ((indicator (process-get process 'google-colab-cell-indicator)))
+      (when (or (not indicator)
+                (and (eq (overlay-buffer indicator) source)
+                     (with-current-buffer source
+                       (save-restriction
+                         (widen)
+                         (save-excursion
+                           (goto-char (overlay-start indicator))
+                           (let ((end (cdr (google-colab--cell-bounds))))
+                             (when (<= (point) location end)
+                               (goto-char location)
+                               (skip-chars-forward " \t\n\r\f\v" end)
+                               (= (point) end))))))))
+        location))))
+
 (defun google-colab--show-streaming-output (process)
   "Display the latest text from an active cell PROCESS."
   (process-put process 'google-colab-output-timer nil)
   (when-let* (((process-live-p process))
-              (location (process-get process 'google-colab-location))
-              ((marker-buffer location)))
+              (location (google-colab--execution-output-location process)))
     (let ((plot (process-get process 'google-colab-plot)))
       (google-colab--show-output
        (google-colab--strip-image-notice (google-colab--output process 32768) plot)
@@ -2177,7 +2204,8 @@ SECTION-RUN contains the heading overlay, last-cell flag and explicit-run flag."
                                ((not (zerop status)) (message "Colab cell failed (exit %d, %s)" status session))
                                (failed (message "Colab cell failed (%s)" session))
                                (t (message "Colab cell finished (%s)" session)))
-                         (google-colab--show-output (google-colab--strip-image-notice output plot) plot location)
+                         (when-let ((display-at (google-colab--execution-output-location process)))
+                           (google-colab--show-output (google-colab--strip-image-notice output plot) plot display-at))
                          (setq completed t))
                      (set-marker location nil)
                      (when (and section-run (or (cadr section-run) failed cancelled (not completed)

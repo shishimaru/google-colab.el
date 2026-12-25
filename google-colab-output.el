@@ -102,6 +102,16 @@ hints.  Larger plots can be scrolled."
     (google-colab--remove-output (point) (point))
     (point)))
 
+(defun google-colab--keep-output-above-inserted-lines (beg end)
+  "Keep results anchored before any newline inserted between BEG and END."
+  (save-excursion
+    (goto-char beg)
+    (when (search-forward "\n" end t)
+      (let ((anchor (1- (point))))
+        (dolist (overlay (overlays-in end end))
+          (when (and (overlay-get overlay 'google-colab-output) (= (overlay-start overlay) end))
+            (move-overlay overlay anchor anchor)))))))
+
 (defun google-colab--table-cells (row)
   "Split a serialized table ROW into cells, including empty cells."
   (let* ((row (concat " " (string-trim (string-replace "\t" " " row)) " "))
